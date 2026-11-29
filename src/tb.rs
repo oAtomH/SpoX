@@ -824,6 +824,8 @@ mod win {
             let st = GetWindowLongPtrW(me, GWL_STYLE);
             SetWindowLongPtrW(me, GWL_STYLE, (st & !(WS_CHILD as isize)) | WS_POPUP as isize);
             SetParent(me, std::ptr::null_mut());
+            let ex = GetWindowLongPtrW(me, GWL_EXSTYLE);
+            SetWindowLongPtrW(me, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
             SetWindowPos(me, HWND_TOPMOST, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
     }
@@ -906,8 +908,11 @@ mod win {
             ShowWindow(me, SW_HIDE);
             let st = GetWindowLongPtrW(me, GWL_STYLE);
             SetWindowLongPtrW(me, GWL_STYLE, (st & !(WS_POPUP as isize)) | WS_CHILD as isize);
+            // layered: the player keeps its own drawing surface inside Explorer's window (without
+            // it, its OpenGL drawing may never reach the screen)
             let ex = GetWindowLongPtrW(me, GWL_EXSTYLE);
-            SetWindowLongPtrW(me, GWL_EXSTYLE, ex & !(WS_EX_TOPMOST as isize));
+            SetWindowLongPtrW(me, GWL_EXSTYLE, (ex & !(WS_EX_TOPMOST as isize)) | WS_EX_LAYERED as isize);
+            SetLayeredWindowAttributes(me, 0, 255, LWA_ALPHA);
             if SetParent(me, host).is_null() {
                 // refused: undo and float
                 SetWindowLongPtrW(me, GWL_STYLE, st);
@@ -918,6 +923,10 @@ mod win {
         }
         SetWindowPos(host, HWND_TOP, pt.x, pt.y, ww, wh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetWindowPos(me, std::ptr::null_mut(), 0, 0, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        log(&format!(
+            "inside the taskbar ({}) at {},{} {}x{} (screen {},{}): player visible {}, host visible {}",
+            class_of(bar), pt.x, pt.y, ww, wh, x, y, IsWindowVisible(me), IsWindowVisible(host)
+        ));
         true
     }
 

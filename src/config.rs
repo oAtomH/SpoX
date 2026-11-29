@@ -110,7 +110,8 @@ pub struct Config {
     pub discord_show: String,
     /// "pixel" (the skin's font.png), "monocraft" or "custom" (a font in %APPDATA%\SpoX\fonts)
     pub font: String,
-    /// taskbar player: "inside" the taskbar (part of it) or "float" (an always-on-top window over it)
+    /// taskbar player: "float" (an always-on-top window over the taskbar) or "inside" (part of
+    /// the taskbar itself; a test option for now)
     pub tb_dock: String,
     /// line along the bottom of the taskbar player: "progress", "volume" or "off"
     pub tb_bar: String,
@@ -210,7 +211,7 @@ impl Default for Config {
             discord_join: false,
             discord_show: "spox".into(),
             font: "pixel".into(),
-            tb_dock: "inside".into(),
+            tb_dock: "float".into(),
             tb_bar: "progress".into(),
             hotkeys: true,
             tb_line2: "artist".into(),
@@ -226,7 +227,7 @@ impl Default for Config {
             text_style: "normal".into(),
             color_over: Default::default(),
             sorts: Default::default(),
-            cfg_version: 7,
+            cfg_version: 8,
             color_hue: 0,
             installed_asked: false,
         }
@@ -266,6 +267,12 @@ impl Config {
                     c.discord_join = false;
                     // the old volume bar setting becomes the new bottom line setting
                     c.tb_bar = if c.tb_volume_bar { "volume".into() } else { "progress".into() };
+                }
+                // 0.15.1: "inside the taskbar" is a test option for now (on some PCs the player
+                // stayed invisible there): back to floating
+                if c.cfg_version < 8 {
+                    c.cfg_version = 8;
+                    c.tb_dock = "float".into();
                 }
                 if c.collapse_anim == "fly" {
                     c.collapse_anim = "tv".into();

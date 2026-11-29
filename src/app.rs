@@ -3396,7 +3396,7 @@ impl App {
             ("Last.fm scrobbling".into(), if c.lastfm_sk.is_empty() { "connect...".into() } else { c.lastfm_user.clone() }, 23),
             ("Taskbar player".into(), String::new(), 0),
             ("Show on taskbar".into(), onoff(c.tb_on), 30),
-            ("Placement".into(), if c.tb_dock == "float" { "floating on top" } else { "inside the taskbar" }.into(), 48),
+            ("Placement".into(), if c.tb_dock == "float" { "floating on top" } else { "inside taskbar (test)" }.into(), 48),
             ("Monitor".into(), match c.tb_monitor.as_str() { "main" => "main".to_string(), "follow" => "follow active window".to_string(), n => format!("monitor {}", n) }, 41),
             ("Position".into(), match c.tb_pos.as_str() { "left" => format!("left side (+{}px)", c.tb_left_offset), "custom" => format!("custom ({}px)", c.tb_offset), _ => "next to tray".to_string() }, 31),
             ("Left side offset (Ctrl+scroll)".into(), format!("{}px", c.tb_left_offset), 42),
