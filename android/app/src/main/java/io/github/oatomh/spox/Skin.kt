@@ -16,7 +16,12 @@ import org.json.JSONObject
  * The desktop skin (PNGs + skin.json from /skin), drawn pixel-perfect: every sprite is scaled by a
  * whole number with no smoothing, exactly like SpoX on Windows.
  */
-class Skin private constructor(val json: JSONObject, private val sprites: Map<String, Bitmap>) {
+class Skin private constructor(val json: JSONObject, private val sprites: Map<String, Bitmap>, private val fonts: Fonts) {
+
+    /** TTF fonts: [main] replaces font.png everywhere (Monocraft or your own font, Settings > Font);
+     *  [fallback] (Monocraft, then the phone's own fonts) draws the letters font.png doesn't have,
+     *  like Greek, Cyrillic, Japanese or Korean, instead of "?". */
+    class Fonts(val main: android.graphics.Typeface?, val mainPixel: Boolean, val fallback: android.graphics.Typeface)
 
     private val plain = Paint().apply { isFilterBitmap = false; isAntiAlias = false; isDither = false }
     private val tinted = HashMap<Int, Paint>()
@@ -101,37 +106,103 @@ class Skin private constructor(val json: JSONObject, private val sprites: Map<St
 
     private fun glyphIndex(ch: Char): Int {
         val i = ch.code - fontFirst
-        return if (i in widths.indices) i else ('?'.code - fontFirst)
+        return if (i in widths.indices && widths[i] > 0) i else -1
     }
 
-    fun textWidth(t: String): Int {
+    /** Stand-ins font.png has for typographic marks (curly quotes, dashes, ellipsis). */
+    private fun sub(ch: Char): String? = when (ch) {
+        '\u2018', '\u2019', '\u201a', '\u2032' -> "'"
+        '\u201c', '\u201d', '\u201e' -> "\""
+        in '\u2010'..'\u2015', '\u2212' -> "-"
+        '\u2026' -> "..."
+        '\u2022', '\u2027' -> "\u00b7"
+        else -> null
+    }
+
+    private val ttfPaints = HashMap<Long, Paint>()
+    /** Size (per 1x pixel) that makes the font's capitals 7 pixels tall like font.png's. */
+    private val ttfK = HashMap<Boolean, Float>()
+
+    private fun face(main: Boolean) = if (main) fonts.main ?: fonts.fallback else fonts.fallback
+    private fun crisp(main: Boolean) = if (main) fonts.mainPixel else true
+
+    private fun kOf(main: Boolean): Float = ttfK.getOrPut(main) {
+        val p = Paint().apply { typeface = face(main); textSize = 100f }
+        val r = Rect(); p.getTextBounds("H", 0, 1, r)
+        val k = if (r.height() > 10) 7f * 100f / r.height() else 9f
+        if (crisp(main)) Math.round(k).toFloat() else k
+    }
+
+    private fun ttfPaint(main: Boolean, size: Float, color: Int): Paint =
+        ttfPaints.getOrPut((if (main) 1L shl 62 else 0L) or (java.lang.Float.floatToIntBits(size).toLong() shl 32) or (color.toLong() and 0xffffffffL)) {
+            Paint().apply {
+                typeface = face(main); textSize = size; this.color = color
+                // pixel fonts at whole sizes: no smoothing, square pixels like font.png
+                isAntiAlias = !crisp(main); isSubpixelText = false; isLinearText = false
+            }.also { if (ttfPaints.size > 64) ttfPaints.clear() }
+        }
+
+    /** Text as runs: (true, TTF text) or (false, font.png text). */
+    private fun runs(t: String): List<Pair<Boolean, String>> {
+        if (fonts.main != null) return listOf(true to t)
+        val out = ArrayList<Pair<Boolean, String>>()
+        val cur = StringBuilder(); var curTtf = false
+        fun flush() { if (cur.isNotEmpty()) { out += curTtf to cur.toString(); cur.clear() } }
+        var i = 0
+        while (i < t.length) {
+            val cp = t.codePointAt(i); val n = Character.charCount(cp); i += n
+            val ch = if (n == 1) cp.toChar() else null
+            val pixel = ch != null && (ch == ' ' || glyphIndex(ch) >= 0 || sub(ch) != null)
+            if (!pixel && (Character.isISOControl(cp) || cp in 0x200B..0x200F || cp in 0xFE00..0xFE0F)) continue
+            if (pixel != !curTtf && cur.isNotEmpty() && !(ch == ' ' && curTtf)) flush()
+            if (cur.isEmpty()) curTtf = !pixel
+            if (pixel && ch != null) cur.append(sub(ch) ?: ch.toString()) else cur.appendCodePoint(cp)
+        }
+        flush()
+        return out
+    }
+
+    private fun bmpWidth(t: String): Int {
         var w = 0
         for (ch in t) {
-            w += if (ch == ' ') fontSpace else {
-                val gi = glyphIndex(ch)
-                (if (gi in widths.indices) widths[gi] else 0) + fontSpacing
-            }
+            w += if (ch == ' ') fontSpace else { val gi = glyphIndex(ch).let { if (it < 0) glyphIndex('?') else it }; (if (gi >= 0) widths[gi] else 0) + fontSpacing }
         }
         return w
     }
 
+    private fun ttfWidth(t: String): Int {
+        val main = fonts.main != null
+        val k = kOf(main)
+        return Math.ceil((ttfPaint(main, k * 8f, Color.WHITE).measureText(t) / 8f).toDouble()).toInt()
+    }
+
+    fun textWidth(t: String): Int = runs(t).sumOf { (ttf, r) -> if (ttf) ttfWidth(r) else bmpWidth(r) }
+
     /** Text at 1x position (x, y) with scale s. Returns the width in 1x pixels. */
     fun text(cv: Canvas, t: String, x: Float, y: Float, s: Float, color: Int): Int {
-        val f = font ?: return 0
         var cx = x
-        for (ch in t) {
-            if (ch == ' ') {
-                cx += fontSpace; continue
+        for ((ttf, r) in runs(t)) {
+            if (ttf) {
+                val main = fonts.main != null
+                val k = kOf(main)
+                // (x, y) is the top of the capitals: the baseline is 7 pixels lower
+                cv.drawText(r, Math.round(cx * s).toFloat(), Math.round((y + 7f) * s).toFloat(), ttfPaint(main, k * s, color))
+                cx += ttfWidth(r)
+                continue
             }
-            val gi = glyphIndex(ch)
-            if (gi !in widths.indices) continue
-            val gw = widths[gi]
-            if (gw > 0) {
-                val sx = (gi % fontCols) * 8
-                val sy = (gi / fontCols) * 16
-                drawPartRaw(cv, f, Rect(sx, sy, sx + gw, sy + 16), cx, y - fontTop, gw.toFloat(), 16f, s, color)
+            val f = font ?: continue
+            for (ch in r) {
+                if (ch == ' ') { cx += fontSpace; continue }
+                val gi = glyphIndex(ch).let { if (it < 0) glyphIndex('?') else it }
+                if (gi < 0) continue
+                val gw = widths[gi]
+                if (gw > 0) {
+                    val sx = (gi % fontCols) * 8
+                    val sy = (gi / fontCols) * 16
+                    drawPartRaw(cv, f, Rect(sx, sy, sx + gw, sy + 16), cx, y - fontTop, gw.toFloat(), 16f, s, color)
+                }
+                cx += gw + fontSpacing
             }
-            cx += gw + fontSpacing
         }
         return (cx - x).toInt()
     }
@@ -195,6 +266,23 @@ class Skin private constructor(val json: JSONObject, private val sprites: Map<St
             Pack("GitHub Dark", 0f, 1f, 0, 0f, 1f, intArrayOf(0x0D1117, 0xC9D1D9, 0x58A6FF)),
             Pack("Matrix", 0f, 1f, 0, 0f, 1f, intArrayOf(0x030A04, 0x8FD9A0, 0x00FF41)),
         )
+
+        /** Settings > Font: "pixel" (the skin's own), "monocraft" or "custom" (a font you picked). */
+        fun fontMode(ctx: Context) = ctx.getSharedPreferences("spox", 0).getString("font", "pixel") ?: "pixel"
+        fun customFontFile(ctx: Context) = java.io.File(ctx.filesDir, "font.ttf")
+
+        private fun loadFonts(ctx: Context): Fonts {
+            val mono = runCatching { android.graphics.Typeface.createFromAsset(ctx.assets, "fonts/Monocraft.ttf") }.getOrDefault(android.graphics.Typeface.MONOSPACE)
+            return when (fontMode(ctx)) {
+                "monocraft" -> Fonts(mono, true, mono)
+                "custom" -> {
+                    val f = customFontFile(ctx)
+                    val face = if (f.exists()) runCatching { android.graphics.Typeface.createFromFile(f) }.getOrNull() else null
+                    Fonts(face, false, mono)
+                }
+                else -> Fonts(null, true, mono)
+            }
+        }
 
         fun packName(ctx: Context) = ctx.getSharedPreferences("spox", 0).getString("pack", "Default") ?: "Default"
 
@@ -303,7 +391,7 @@ class Skin private constructor(val json: JSONObject, private val sprites: Map<St
                     }
                 }
             }
-            return Skin(json, map)
+            return Skin(json, map, loadFonts(ctx))
         }
     }
 }

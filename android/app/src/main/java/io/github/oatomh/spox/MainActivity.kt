@@ -11,6 +11,7 @@ import android.service.notification.NotificationListenerService
 import android.content.ComponentName
 
 class MainActivity : Activity() {
+    private companion object { const val PICK_FONT = 41 }
     private lateinit var view: PlayerView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,11 +57,14 @@ class MainActivity : Activity() {
                 "Last.fm scrobbling" to if (Stats.lastfmOn()) Stats.lastfmUser() else "connect...",
                 "#Look" to "",
                 "Colour pack" to Skin.packName(this),
+                "Font" to when (Skin.fontMode(this)) { "monocraft" -> "Monocraft"; "custom" -> if (Skin.customFontFile(this).exists()) "your font" else "SpoX pixel"; else -> "SpoX pixel" },
+                "Your own font (.ttf / .otf)" to if (Skin.customFontFile(this).exists()) "change..." else "pick...",
                 "Player in notifications" to when (SpoxNotification.style(this)) { "pixel" -> "pixel card"; "media" -> "phone's player"; else -> "off" },
                 "Lock screen player" to SpoxNotification.lockStatus(this),
                 "Lock screen check" to "copy report",
                 "Lock screen buttons" to if (SpoxNotification.lockButtons(this) == "like") "heart and + / -" else "shuffle and repeat",
                 "Lock screen art" to when (SpoxNotification.lockArt(this)) { "cover" -> "cover"; "pixel" -> "pixel cover"; else -> "framed pixel cover" },
+                "Live lyrics on the phone's player" to if (SpoxNotification.lockLyrics(this)) "on (line under the title)" else "off",
                 "Mini player: heart and + / -" to if (prefs.getBoolean("mini_extras", false)) "on" else "off",
                 "App icon follows colour pack" to if (AppIcon.follows(this)) "on (switches while paused)" else "off",
                 "Keep screen on" to when (prefs.getString("keep_on", "off")) { "player" -> "while playing"; "always" -> "while SpoX is open"; else -> "off" },
@@ -119,6 +123,10 @@ class MainActivity : Activity() {
                         sizes.map { mb -> PlayerView.SheetItem(if (mb >= 1024) "${mb / 1024} GB" else "$mb MB", "", mb == cur) { prefs.edit().putInt("cache_mb", mb).apply(); cacheAt = 0 } }))
                 }
                 "Visualizer" -> prefs.edit().putString("vis_style", if (prefs.getString("vis_style", "mirror") == "mirror") "bars" else "mirror").apply()
+                "Live lyrics on the phone's player" -> {
+                    prefs.edit().putBoolean("lock_lyrics", !SpoxNotification.lockLyrics(this)).apply()
+                    SpoxNotification.refresh(this)
+                }
                 "Lock screen buttons" -> {
                     prefs.edit().putString("lock_buttons", if (SpoxNotification.lockButtons(this) == "like") "modes" else "like").apply()
                     SpoxNotification.refresh(this)
@@ -135,6 +143,16 @@ class MainActivity : Activity() {
                         .setPrimaryClip(android.content.ClipData.newPlainText("SpoX Engine report", eng.reportText()))
                     view.say("Engine report copied")
                 }
+                "Font" -> {
+                    val has = Skin.customFontFile(this).exists()
+                    val opts = if (has) listOf("pixel", "monocraft", "custom") else listOf("pixel", "monocraft")
+                    val names = mapOf("pixel" to "SpoX pixel", "monocraft" to "Monocraft (Minecraft style)", "custom" to "Your font")
+                    val cur = Skin.fontMode(this)
+                    view.show(PlayerView.Sheet("Font", listOf("Letters SpoX's pixel font doesn't have (Greek,", "Cyrillic, Japanese, Korean...) always come", "from Monocraft or the phone's own fonts."),
+                        opts.map { o -> PlayerView.SheetItem(names[o] ?: o, "", o == cur) { setFont(o) } } +
+                            PlayerView.SheetItem("Pick your own font...", "", false) { pickFont() }))
+                }
+                "Your own font (.ttf / .otf)" -> pickFont()
                 "Colour pack" -> view.packSheet { name ->
                     prefs.edit().putString("pack", name).apply()
                     Skin.reload()
@@ -332,6 +350,41 @@ class MainActivity : Activity() {
     }
 
     /** The Soloist key: same one as SpoX on Windows; it stays on this phone. */
+    private fun setFont(mode: String) {
+        getSharedPreferences("spox", 0).edit().putString("font", mode).apply()
+        Skin.reload()
+        PlayerWidget.updateAll(this)
+        SpoxNotification.refresh(this)
+        view.invalidate()
+    }
+
+    /** Your own font: the phone's file picker (fonts can't be chosen any other way), copied into SpoX. */
+    private fun pickFont() {
+        runCatching {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("font/ttf", "font/otf", "font/sfnt", "application/x-font-ttf", "application/x-font-otf", "application/vnd.ms-opentype", "application/octet-stream")), PICK_FONT)
+        }.onFailure { view.say("No file picker on this phone") }
+    }
+
+    @Deprecated("plain Activity API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_FONT || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        val f = Skin.customFontFile(this)
+        val tmp = java.io.File(filesDir, "font.tmp")
+        val ok = runCatching {
+            contentResolver.openInputStream(uri)?.use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
+            // a real font? (Android throws on anything else)
+            android.graphics.Typeface.createFromFile(tmp).also { if (it == android.graphics.Typeface.DEFAULT) error("not a font") }
+            tmp.length() in 1024..(40L shl 20)
+        }.getOrDefault(false)
+        if (!ok) { tmp.delete(); view.say("That file isn't a font SpoX can use"); return }
+        tmp.renameTo(f)
+        setFont("custom")
+        view.say("Font changed")
+    }
+
     private fun askKey() {
         val eng = io.github.oatomh.spox.engine.Engine.get(this)
         view.ask("Your Soloist key", "Soloist API key", eng.prefs.getString("key", "").orEmpty(), password = true,

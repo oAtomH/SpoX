@@ -10,6 +10,9 @@ object Quick {
     @Volatile private var liked: Boolean? = null
     @Volatile private var likedAt = 0L
 
+    /** The heart as last known (no request): part of the player's "did anything change" check. */
+    fun likedNow(): Boolean? = liked
+
     private fun trackUri(ctx: Context) = Engine.get(ctx).now.track?.uri
 
     /** Liked? Cached; asks Spotify when the song changes or every 10 minutes (each request uses the

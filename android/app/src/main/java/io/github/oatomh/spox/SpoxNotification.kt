@@ -83,6 +83,33 @@ object SpoxNotification {
         session = s
     }
 
+    /** Live lyrics on the phone's player: the line being sung replaces the artist (lock screen,
+     *  Now Bar, notification), the artist moves to the album line. */
+    fun lockLyrics(ctx: Context) = ctx.getSharedPreferences("spox", 0).getBoolean("lock_lyrics", false)
+
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private var nextLine: Runnable? = null
+    private var lyricsFor = ""
+    private var lyricsNow: Lyrics.Result? = null
+
+    /** The line being sung now (and when the next one starts), if live lyrics are on and known. */
+    private fun lyricLine(ctx: Context, st: Player.State): Pair<String, Long>? {
+        if (!lockLyrics(ctx) || st.title.isEmpty()) return null
+        val key = "${st.artist}|${st.title}"
+        if (key != lyricsFor) {
+            lyricsFor = key; lyricsNow = null
+            Lyrics.fetch(st.title, st.artist, st.album, st.durationMs) { r ->
+                main.post { if (lyricsFor == key) { lyricsNow = r; refresh(ctx) } }
+            }
+        }
+        val l = lyricsNow?.takeIf { it.synced && it.lines.isNotEmpty() } ?: return null
+        val pos = st.position() + 250
+        val i = l.lines.indexOfLast { it.first <= pos }
+        val line = if (i < 0) "" else l.lines[i].second
+        val next = l.lines.getOrNull(i + 1)?.first ?: -1L
+        return (line.ifBlank { "\u266A" }) to (if (next > pos) next - pos else -1L)
+    }
+
     /** Which two extra buttons the phone's player shows: "like" (heart, + / -) or "modes" (shuffle, repeat). */
     fun lockButtons(ctx: Context) = ctx.getSharedPreferences("spox", 0).getString("lock_buttons", "like") ?: "like"
 
@@ -293,7 +320,13 @@ object SpoxNotification {
         // the song position only matters when it jumps (a seek): Android moves the bar by itself.
         // So rebuild on "when did this song start" changing, not on every position report.
         val at = if (st.playing) (st.positionAt - st.positionMs) / 2000 else st.positionMs / 1000
-        val key = "${style(ctx)}|${st.title}|${st.artist}|${st.playing}|$at|${st.art?.generationId}|${st.shuffle}|${st.repeat}"
+        // live lyrics: the next line comes with its own update, timed to the song
+        nextLine?.let { main.removeCallbacks(it) }; nextLine = null
+        val ly = if (style(ctx) == "pixel") null else lyricLine(ctx, st)
+        if (ly != null && st.playing && ly.second > 0) {
+            nextLine = Runnable { update(ctx) }.also { main.postDelayed(it, ly.second.coerceAtLeast(200)) }
+        }
+        val key = "${style(ctx)}|${st.title}|${st.artist}|${st.playing}|$at|${st.art?.generationId}|${st.shuffle}|${st.repeat}|${ly?.first}|${Quick.likedNow()}"
         if (key == lastKey) return
         lastKey = key
         val open = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -309,8 +342,8 @@ object SpoxNotification {
         s.setMetadata(
             MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, st.title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, st.artist)
-                .putString(MediaMetadata.METADATA_KEY_ALBUM, st.album)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, ly?.first ?: st.artist)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, if (ly != null) st.artist else st.album)
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, st.durationMs)
                 .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
                 .build()
@@ -346,7 +379,7 @@ object SpoxNotification {
             .setSmallIcon(R.drawable.ic_stat_spox)
             .setLargeIcon(art)
             .setContentTitle(st.title)
-            .setContentText(st.artist)
+            .setContentText(ly?.first ?: st.artist)
             .setSubText(if (Player.fromEngine) "SpoX" else "SpoX · Spotify")
             .setContentIntent(open)
             // SpoX Engine keeps its player put (it's the engine's notification); the Spotify-app
