@@ -69,6 +69,17 @@ pub struct Font {
     widths: Vec<u8>,
     /// 1 px drop shadow under every letter (style lab)
     pub shadow: Option<Color32>,
+    /// Monocraft / your own font for everything (Settings > Font) instead of font.png
+    ttf: bool,
+    ctx: egui::Context,
+}
+
+/// One letter: a cell of font.png, a space, or a letter drawn with a TTF font.
+#[derive(Clone, Copy)]
+enum G {
+    Space,
+    Bmp(usize),
+    Ttf(char),
 }
 
 pub struct Skin {
@@ -185,6 +196,8 @@ impl Skin {
                 line_h: num("line_height", 10.0) as f32,
                 widths,
                 shadow: cfg.text_shadow.then(|| json["colors"]["text_shadow"].as_str().and_then(parse_color).unwrap_or(Color32::from_rgba_unmultiplied(0, 0, 0, 170))),
+                ttf: crate::fonts::mode() != "pixel",
+                ctx: ctx.clone(),
             }
         });
         Self { sprites, font, vis_colors, json }
@@ -233,14 +246,19 @@ impl Font {
         (i < self.widths.len() && self.widths[i] > 0).then_some(i)
     }
 
-    /// Maps a char to the glyphs we can draw (typographic quotes, dashes, ellipsis...).
-    fn glyphs(&self, c: char, out: &mut Vec<Option<usize>>) {
+    /// Maps a char to the glyphs we can draw (typographic quotes, dashes, ellipsis...). Letters
+    /// font.png doesn't have (Greek, Cyrillic, Japanese...) come from a TTF font instead of "?".
+    fn glyphs(&self, c: char, out: &mut Vec<G>) {
         if c == ' ' || c == '\u{a0}' || c == '\t' {
-            out.push(None);
+            out.push(G::Space);
+            return;
+        }
+        if self.ttf {
+            out.push(G::Ttf(c));
             return;
         }
         if let Some(i) = self.index(c) {
-            out.push(Some(i));
+            out.push(G::Bmp(i));
             return;
         }
         let sub: &str = match c {
@@ -250,26 +268,75 @@ impl Font {
             '\u{2026}' => "...",
             '\u{2022}' | '\u{2027}' => "\u{b7}",
             '\u{25be}' | '\u{25bc}' => "v",
-            _ => "?",
+            _ => {
+                if !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}') {
+                    out.push(G::Ttf(c));
+                }
+                return;
+            }
         };
         for s in sub.chars() {
-            out.push(self.index(s).or(self.index('?')));
+            out.push(self.index(s).or(self.index('?')).map(G::Bmp).unwrap_or(G::Space));
         }
     }
 
-    pub fn width(&self, s: &str) -> f32 {
+    fn family(&self) -> &'static str {
+        if self.ttf { crate::fonts::MAIN } else { crate::fonts::FALLBACK }
+    }
+
+    /// Splits text into runs: font.png letters one by one, TTF letters as whole runs (so the TTF
+    /// font can join and space them itself).
+    fn runs(&self, text: &str) -> Vec<(Vec<G>, Option<String>)> {
         let mut g = Vec::new();
-        for c in s.chars() {
+        for c in text.chars() {
             self.glyphs(c, &mut g);
         }
-        let mut w = 0.0;
-        for gi in &g {
-            w += match gi {
-                None => self.space,
-                Some(i) => self.widths[*i] as f32 + self.spacing,
-            };
+        let mut out: Vec<(Vec<G>, Option<String>)> = Vec::new();
+        for x in g {
+            match (x, out.last_mut()) {
+                (G::Ttf(c), Some((_, Some(run)))) => run.push(c),
+                // spaces inside a TTF run stay in it (TTF mode: the whole line is one run)
+                (G::Space, Some((_, Some(run)))) if self.ttf => run.push(' '),
+                (G::Ttf(c), _) => out.push((Vec::new(), Some(c.to_string()))),
+                (other, Some((v, None))) => v.push(other),
+                (other, _) => out.push((vec![other], None)),
+            }
         }
-        if matches!(g.last(), Some(Some(_))) {
+        out
+    }
+
+    /// Width of a TTF run in skin pixels.
+    fn run_width(&self, run: &str) -> f32 {
+        let fam = self.family();
+        let (k, _) = crate::fonts::metrics(&self.ctx, fam);
+        // measured at 4x and scaled down: tiny sizes round too much
+        let galley = self.ctx.fonts(|f| f.layout_no_wrap(run.to_string(), egui::FontId::new(k * 4.0, egui::FontFamily::Name(fam.into())), Color32::WHITE));
+        galley.size().x / 4.0
+    }
+
+    pub fn width(&self, s: &str) -> f32 {
+        let mut w = 0.0;
+        let mut last_bmp = false;
+        for (gs, run) in self.runs(s) {
+            if let Some(r) = run {
+                w += self.run_width(&r);
+                last_bmp = false;
+                continue;
+            }
+            for gi in gs {
+                match gi {
+                    G::Bmp(i) => {
+                        w += self.widths[i] as f32 + self.spacing;
+                        last_bmp = true;
+                    }
+                    _ => {
+                        w += self.space;
+                        last_bmp = false;
+                    }
+                }
+            }
+        }
+        if last_bmp {
             w -= self.spacing;
         }
         w.max(0.0)
@@ -284,26 +351,38 @@ impl Font {
     }
 
     fn draw_raw(&self, p: &egui::Painter, o: Pos2, s: f32, x: f32, y: f32, text: &str, col: Color32) -> f32 {
-        let mut g = Vec::new();
-        for c in text.chars() {
-            self.glyphs(c, &mut g);
-        }
         let mut cx = x;
-        for gi in g {
-            match gi {
-                None => cx += self.space,
-                Some(i) => {
-                    let (gx, gy) = ((i as u32 % self.cols) as f32 * self.cell_w, (i as u32 / self.cols) as f32 * self.cell_h);
-                    let rect = Rect::from_min_size(
-                        Pos2::new(o.x + cx * s, o.y + (y - self.top) * s),
-                        Vec2::new(self.cell_w * s, self.cell_h * s),
-                    );
-                    let uv = Rect::from_min_max(
-                        Pos2::new(gx / self.sheet.x, gy / self.sheet.y),
-                        Pos2::new((gx + self.cell_w) / self.sheet.x, (gy + self.cell_h) / self.sheet.y),
-                    );
-                    p.image(self.tex.id(), rect, uv, col);
-                    cx += self.widths[i] as f32 + self.spacing;
+        for (gs, run) in self.runs(text) {
+            if let Some(r) = run {
+                // a writing system none of the loaded fonts has: load a Windows font for it
+                if r.chars().any(|c| !c.is_ascii() && !self.ctx.fonts(|f| f.has_glyph(&egui::FontId::new(10.0, egui::FontFamily::Name(self.family().into())), c))) {
+                    for c in r.chars() {
+                        crate::fonts::need(&self.ctx, c);
+                    }
+                }
+                let fam = self.family();
+                let (k, top) = crate::fonts::metrics(&self.ctx, fam);
+                let pos = Pos2::new((o.x + cx * s).round(), (o.y + (y - top) * s).round());
+                p.text(pos, egui::Align2::LEFT_TOP, &r, egui::FontId::new(k * s, egui::FontFamily::Name(fam.into())), col);
+                cx += self.run_width(&r);
+                continue;
+            }
+            for gi in gs {
+                match gi {
+                    G::Bmp(i) => {
+                        let (gx, gy) = ((i as u32 % self.cols) as f32 * self.cell_w, (i as u32 / self.cols) as f32 * self.cell_h);
+                        let rect = Rect::from_min_size(
+                            Pos2::new(o.x + cx * s, o.y + (y - self.top) * s),
+                            Vec2::new(self.cell_w * s, self.cell_h * s),
+                        );
+                        let uv = Rect::from_min_max(
+                            Pos2::new(gx / self.sheet.x, gy / self.sheet.y),
+                            Pos2::new((gx + self.cell_w) / self.sheet.x, (gy + self.cell_h) / self.sheet.y),
+                        );
+                        p.image(self.tex.id(), rect, uv, col);
+                        cx += self.widths[i] as f32 + self.spacing;
+                    }
+                    _ => cx += self.space,
                 }
             }
         }

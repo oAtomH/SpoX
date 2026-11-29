@@ -5,6 +5,7 @@ mod art;
 mod config;
 mod desktop;
 mod discord;
+mod fonts;
 mod install;
 mod lyrics;
 mod net;

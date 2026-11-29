@@ -241,6 +241,7 @@ impl App {
         let saved_name = cfg_v.profile_name.clone();
         let cfg: Shared = Arc::new(Mutex::new(cfg_v));
         let (tx, rx) = std::sync::mpsc::channel();
+        crate::fonts::install(&ctx, &cfg.lock().unwrap().font.clone());
         let skin = std::sync::Arc::new(Skin::load(&ctx));
         let bars = skin.num("/vis/bars", 18.0) as usize;
         let demo = std::env::var("SPOX_DEMO").is_ok();
@@ -428,6 +429,8 @@ impl App {
             t(7, "Seven Nation Army", "The White Stripes", "Elephant", 232_000),
             t(8, "Electric Feel", "MGMT", "Oracular Spectacular", 229_000),
             t(9, "Do I Wanna Know?", "Arctic Monkeys", "AM", 272_000),
+            t(10, "夜に駆ける", "YOASOBI", "THE BOOK", 261_000),
+            t(11, "Группа крови", "Кино", "Группа крови", 286_000),
         ];
         let pl = Playlist { uri: "spotify:playlist:demo".into(), id: "demo".into(), name: "Gym mix".into(), total: 48, owned: true };
         self.playlists = vec![
@@ -445,7 +448,7 @@ impl App {
         self.play.logged_in = true;
         self.play.is_active = true;
         self.play.status = if mode == "paused" { "paused".into() } else { "playing".into() };
-        self.play.track = Some(self.tracks[0].clone());
+        self.play.track = Some(self.tracks[if mode == "intl" { 11 } else if mode == "cjk" { 10 } else { 0 }].clone());
         self.play.pos_ms = 35_000.0;
         self.play.pos_ts = now_ms();
         self.play.volume = 65;
@@ -776,8 +779,10 @@ impl App {
                 }
                 self.liked = self.liked_known.get(&t.uri).copied();
                 self.liked_uri = t.uri.clone();
-                if self.signed_in && t.uri.starts_with("spotify:track:") {
+                // already known as liked (your Liked Songs list): no need to ask Spotify
+                if self.signed_in && t.uri.starts_with("spotify:track:") && self.liked != Some(true) {
                     let _ = self.web.send(Req::CheckLiked(t.uri.clone()));
+                    self.liked_checked = Instant::now();
                 }
             }
         }
@@ -3359,6 +3364,12 @@ impl App {
             ("Album art".into(), if c.art_mode == "sharp" { "sharp" } else { "pixel" }.into(), 11),
             ("Pixel art colours".into(), c.art_colors.to_string(), 12),
             ("CAPITAL titles".into(), onoff(c.uppercase), 13),
+            ("Font".into(), match crate::fonts::mode().as_str() {
+                "monocraft" => "Monocraft".to_string(),
+                "custom" => format!("yours: {}", crate::fonts::user_name().unwrap_or_default()),
+                _ => "SpoX pixel".to_string(),
+            }, 28),
+            ("Your own font (.ttf / .otf)".into(), crate::fonts::user_font().map(|(n, _)| n).unwrap_or_else(|| "open folder...".into()), 29),
             ("Tooltips".into(), onoff(c.tooltips), 14),
             ("My name + picture".into(), onoff(c.show_profile), 15),
             ("Style lab (advanced)".into(), onoff(c.dev_mode), 70),
@@ -3376,6 +3387,7 @@ impl App {
             ("Last.fm scrobbling".into(), if c.lastfm_sk.is_empty() { "connect...".into() } else { c.lastfm_user.clone() }, 23),
             ("Taskbar player".into(), String::new(), 0),
             ("Show on taskbar".into(), onoff(c.tb_on), 30),
+            ("Placement".into(), if c.tb_dock == "float" { "floating on top" } else { "inside the taskbar" }.into(), 48),
             ("Monitor".into(), match c.tb_monitor.as_str() { "main" => "main".to_string(), "follow" => "follow active window".to_string(), n => format!("monitor {}", n) }, 41),
             ("Position".into(), match c.tb_pos.as_str() { "left" => format!("left side (+{}px)", c.tb_left_offset), "custom" => format!("custom ({}px)", c.tb_offset), _ => "next to tray".to_string() }, 31),
             ("Left side offset (Ctrl+scroll)".into(), format!("{}px", c.tb_left_offset), 42),
@@ -3402,7 +3414,7 @@ impl App {
                 43,
             ),
             ("Dim when paused".into(), onoff(c.tb_paused_dim), 44),
-            ("Volume bar".into(), onoff(c.tb_volume_bar), 45),
+            ("Line under the song".into(), match c.tb_bar.as_str() { "volume" => "volume", "off" => "off", _ => "song progress" }.into(), 45),
             ("Show".into(), if c.tb_show_when == "hidden" { "only when SpoX is hidden" } else { "always" }.into(), 46),
             ("Over fullscreen apps".into(), match c.tb_fullscreen.as_str() { "hide" => "hide", "normal" => "stay", "info" => "info only", _ => "move to other monitor" }.into(), 34),
             ("Click album art".into(), act(&c.tb_click_art), 35),
@@ -3413,11 +3425,16 @@ impl App {
             ("Scroll wheel".into(), act(&c.tb_wheel), 40),
             ("Discord".into(), String::new(), 0),
             ("Show song on Discord".into(), onoff(c.discord), 47),
-            ("Friends with SpoX can join".into(), onoff(c.discord_join), 78),
+            ("Discord says".into(), match c.discord_show.as_str() { "song" => "Listening to <song>", "artist" => "Listening to <artist>", _ => "Listening to SpoX" }.into(), 7),
+            ("Hide when paused".into(), if c.discord_paused_min == 0 { "never".to_string() } else { format!("after {} min", c.discord_paused_min) }, 8),
+            ("Friends with SpoX can join".into(), if c.discord_join { "on (no buttons)" } else { "off" }.into(), 78),
             ("Status".into(), {
                 let st = crate::discord::STATE.lock().unwrap().clone();
                 if !c.discord { "off".into() } else if st.is_empty() { "starting...".into() } else { st }
             }, 79),
+            // Discord shows the Spotify account's own status first: that one is Discord's
+            // Spotify connection (it shows whatever plays on the account, Soloist too)
+            ("Spotify's own status on top?".into(), "turn off in Discord...".into(), 9),
             ("App".into(), String::new(), 0),
             ("Update automatically".into(), onoff(c.auto_update), 63),
             ("Check for updates".into(), { let u = crate::update::status(); if u.is_empty() { "check now".into() } else { u } }, 96),
@@ -3460,6 +3477,7 @@ impl App {
         let mut reskin = false;
         let mut saved_pack: Option<String> = None;
         let mut startup: Option<bool> = None;
+        let mut note: Option<&str> = None;
         {
             let mut c = self.cfg.lock().unwrap();
             match id {
@@ -3641,10 +3659,41 @@ impl App {
                 }
                 43 => c.tb_lines = cycle(&c.tb_lines, &["auto", "one", "two"]),
                 44 => c.tb_paused_dim = !c.tb_paused_dim,
-                45 => c.tb_volume_bar = !c.tb_volume_bar,
+                45 => c.tb_bar = cycle(&c.tb_bar, &["progress", "volume", "off"]),
+                48 => c.tb_dock = cycle(&c.tb_dock, &["inside", "float"]),
                 46 => c.tb_show_when = cycle(&c.tb_show_when, &["always", "hidden"]),
                 47 => c.discord = !c.discord,
                 78 => c.discord_join = !c.discord_join,
+                7 => c.discord_show = cycle(&c.discord_show, &["spox", "song", "artist"]),
+                8 => {
+                    let opts = [5u32, 15, 60, 0, 1];
+                    let i = opts.iter().position(|m| *m == c.discord_paused_min).unwrap_or(0);
+                    c.discord_paused_min = opts[if back { (i + opts.len() - 1) % opts.len() } else { (i + 1) % opts.len() }];
+                }
+                28 => {
+                    let has_user = crate::fonts::user_font().is_some();
+                    let opts: &[&str] = if has_user { &["pixel", "monocraft", "custom"] } else { &["pixel", "monocraft"] };
+                    c.font = cycle(&crate::fonts::mode(), opts);
+                    crate::fonts::install(&self.ctx, &c.font);
+                    crate::fonts::reset_metrics();
+                    reskin = true;
+                    if !has_user && !back && c.font == "pixel" {
+                        note = Some("PUT A .TTF IN THE FONTS FOLDER FOR YOUR OWN FONT");
+                    }
+                }
+                29 => {
+                    crate::fonts::open_fonts_dir();
+                    if crate::fonts::user_font().is_some() {
+                        c.font = "custom".into();
+                        crate::fonts::install(&self.ctx, &c.font);
+                        crate::fonts::reset_metrics();
+                        reskin = true;
+                    }
+                }
+                9 => {
+                    crate::discord::open_connections();
+                    note = Some("DISCORD: CONNECTIONS > SPOTIFY > DISPLAY AS STATUS OFF");
+                }
                 63 => c.auto_update = !c.auto_update,
                 96 => crate::update::check_now(self.tx.clone(), self.ctx.clone()),
                 64 => c.hide_tray_with_player = !c.hide_tray_with_player,
@@ -3727,6 +3776,9 @@ impl App {
         }
         if let Some(on) = startup {
             set_start_with_windows(on);
+        }
+        if let Some(n) = note {
+            self.osd(n);
         }
     }
 
@@ -4312,8 +4364,10 @@ impl eframe::App for App {
             }
         }
         self.note_history();
-        // likes change on other devices too: ask again every 30 s while something plays
-        if self.signed_in && self.play.status == "playing" && self.liked_checked.elapsed() > Duration::from_secs(30) {
+        // likes change on other devices too: ask again now and then while something plays. Every
+        // request counts against the Client ID's Spotify allowance (shared with the phone), and
+        // asking every 30 s used most of it: once every 10 minutes is plenty
+        if self.signed_in && self.play.status == "playing" && self.liked_checked.elapsed() > Duration::from_secs(600) {
             self.liked_checked = Instant::now();
             if let Some(t) = self.play.track.as_ref().filter(|t| t.uri.starts_with("spotify:track:")) {
                 let _ = self.web.send(Req::CheckLiked(t.uri.clone()));

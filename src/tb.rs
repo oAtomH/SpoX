@@ -328,13 +328,25 @@ pub fn ui(sh: &TbShared, ctx: &egui::Context) {
         let clip = p.with_clip_rect(area);
         let playing = play.status == "playing" || play.status == "buffering";
 
-        // what to show: OSD > hover tip > song
+        // what to show: OSD > song (hovering the text: the time instead of the artist)
         let osd_msg = sh.ui.lock().unwrap().osd.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_millis(1200)).map(|(m, _)| m.clone());
+        let hover_text = !info_only && over(16.0, 0.0, tw + 4.0, 16.0);
+        let clock = |ms: f64| {
+            let sec = (ms / 1000.0).max(0.0) as u64;
+            format!("{}:{:02}", sec / 60, sec % 60)
+        };
         let (l1, l2) = match (&osd_msg, &play.track) {
             (Some(m), _) => (m.clone(), String::new()),
+            (None, Some(t)) if hover_text && t.duration_ms > 0 => {
+                (t.name.clone(), format!("{} / {}", clock(play.position(now_ms())), clock(t.duration_ms as f64)))
+            }
             (None, Some(t)) => (t.name.clone(), t.artists.clone()),
             (None, None) => ("SpoX".into(), "Nothing playing".into()),
         };
+        if hover_text && playing {
+            // the time ticks while hovered
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         if let Some(f) = skin.font.as_ref() {
             let c1 = skin.json["colors"]["tb_title"].as_str().and_then(crate::skin::parse_color).unwrap_or(skin.color("title"));
             let c2 = skin.json["colors"]["tb_artist"].as_str().and_then(crate::skin::parse_color).unwrap_or(skin.color("info"));
@@ -373,11 +385,19 @@ pub fn ui(sh: &TbShared, ctx: &egui::Context) {
                 animate |= marquee(&line, x1, y0 + 2.0, c1);
             }
         }
-        // volume bar along the bottom of the text area
+        // a line along the bottom of the text area: how far into the song (or the volume). The
+        // volume always shows for a moment while it changes.
         let vol_flash = sh.ui.lock().unwrap().vol_shown.map(|t| t.elapsed() < Duration::from_millis(1500)).unwrap_or(false);
-        if cfg.tb_volume_bar || vol_flash {
+        let frac = if vol_flash || cfg.tb_bar == "volume" {
+            Some(play.volume as f32 / 100.0)
+        } else if cfg.tb_bar == "progress" {
+            play.track.as_ref().filter(|t| t.duration_ms > 0).map(|t| (play.position(now_ms()) / t.duration_ms as f64) as f32)
+        } else {
+            None
+        };
+        if let Some(frac) = frac {
             let y = area.max.y - s.max(1.0);
-            let w = (area.width() * (play.volume as f32 / 100.0).clamp(0.0, 1.0)).round();
+            let w = (area.width() * frac.clamp(0.0, 1.0)).round();
             let back = skin.json["colors"]["tb_vol_back"].as_str().and_then(crate::skin::parse_color).unwrap_or(Color32::from_rgb(28, 53, 39));
             let col = skin.json["colors"]["tb_vol"].as_str().and_then(crate::skin::parse_color).unwrap_or(skin.color("title"));
             p.rect_filled(Rect::from_min_size(Pos2::new(area.min.x, y), Vec2::new(area.width(), s)), 0.0, back.gamma_multiply(if dim { dim_k } else { 1.0 }));
@@ -571,6 +591,15 @@ mod win {
         if me.is_null() {
             return;
         }
+        let host = HOST.load(Ordering::SeqCst) as HWND;
+        if !host.is_null() {
+            // inside the taskbar: stay above the taskbar's own content (Windows 11 redraws its
+            // icons in a layer that can come forward), nothing else to do
+            unsafe {
+                SetWindowPos(host, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+            }
+            return;
+        }
         unsafe {
             if IsWindowVisible(me) != 0 {
                 SetWindowPos(me, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
@@ -602,6 +631,13 @@ mod win {
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 DispatchMessageW(&msg);
             }
+        }
+    }
+
+    fn log(line: &str) {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::cache_dir().join("taskbar.log")) {
+            let _ = writeln!(f, "{} {}", crate::config::now_ms(), line);
         }
     }
 
@@ -734,6 +770,180 @@ mod win {
         }
     }
 
+    // ---- living inside the taskbar ---------------------------------------------------------------
+    // "Inside the taskbar" (default): the player becomes part of the taskbar itself, like the
+    // taskbar's own buttons. Windows then does the hard parts: it moves with an auto-hiding
+    // taskbar, disappears under fullscreen apps, Start / search / the tray overflow open on top of
+    // it, and it never fights the taskbar for "on top" (no flicker, no polling to stay visible).
+    //
+    // The player sits in a small window of SpoX's own ("host") that is the taskbar's child. If
+    // Explorer restarts, the taskbar takes its children down with it: the host gets told first
+    // and hands the player back (a floating, hidden window) before that can happen, then the
+    // player moves into the new taskbar.
+
+    static HOST: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static HOST_BAR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    /// Makes the player a normal floating window again (not inside anything), hidden.
+    unsafe fn release(me: HWND) {
+        if me.is_null() || IsWindow(me) == 0 {
+            return;
+        }
+        if !GetParent(me).is_null() {
+            ShowWindow(me, SW_HIDE);
+            let st = GetWindowLongPtrW(me, GWL_STYLE);
+            SetWindowLongPtrW(me, GWL_STYLE, (st & !(WS_CHILD as isize)) | WS_POPUP as isize);
+            SetParent(me, std::ptr::null_mut());
+            SetWindowPos(me, HWND_TOPMOST, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+        // WM_DESTROY reaches a window before its children are destroyed: rescue the player
+        if msg == WM_DESTROY {
+            if HOST.load(Ordering::SeqCst) == h as isize {
+                HOST.store(0, Ordering::SeqCst);
+                HOST_BAR.store(0, Ordering::SeqCst);
+            }
+            let me = ME.load(Ordering::SeqCst) as HWND;
+            if !me.is_null() && GetParent(me) == h {
+                release(me);
+            }
+            return 0;
+        }
+        DefWindowProcW(h, msg, wp, lp)
+    }
+
+    fn host_class() -> Vec<u16> {
+        static REG: std::sync::Once = std::sync::Once::new();
+        let name = w("SpoXTaskbarHost");
+        REG.call_once(|| unsafe {
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(host_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_HAND),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        });
+        name
+    }
+
+    /// Puts the player inside `bar` at (x, y) (screen pixels), w x h. false = Windows said no
+    /// (then the caller floats it like before).
+    unsafe fn dock(me: HWND, bar: HWND, x: i32, y: i32, ww: i32, wh: i32) -> bool {
+        let mut host = HOST.load(Ordering::SeqCst) as HWND;
+        if !host.is_null() && (IsWindow(host) == 0 || HOST_BAR.load(Ordering::SeqCst) != bar as isize) {
+            // other taskbar (other monitor, or Explorer restarted): start over there
+            release(me);
+            if IsWindow(host) != 0 {
+                DestroyWindow(host);
+            }
+            HOST.store(0, Ordering::SeqCst);
+            host = std::ptr::null_mut();
+        }
+        let mut pt = windows_sys::Win32::Foundation::POINT { x, y };
+        windows_sys::Win32::Graphics::Gdi::MapWindowPoints(std::ptr::null_mut(), bar, &mut pt, 1);
+        if host.is_null() {
+            let cls = host_class();
+            host = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                cls.as_ptr(),
+                w("SpoX").as_ptr(),
+                WS_CHILD | WS_CLIPCHILDREN,
+                pt.x,
+                pt.y,
+                ww,
+                wh,
+                bar,
+                std::ptr::null_mut(),
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            );
+            if host.is_null() {
+                return false;
+            }
+            HOST.store(host as isize, Ordering::SeqCst);
+            HOST_BAR.store(bar as isize, Ordering::SeqCst);
+        }
+        if GetParent(me) != host {
+            ShowWindow(me, SW_HIDE);
+            let st = GetWindowLongPtrW(me, GWL_STYLE);
+            SetWindowLongPtrW(me, GWL_STYLE, (st & !(WS_POPUP as isize)) | WS_CHILD as isize);
+            let ex = GetWindowLongPtrW(me, GWL_EXSTYLE);
+            SetWindowLongPtrW(me, GWL_EXSTYLE, ex & !(WS_EX_TOPMOST as isize));
+            if SetParent(me, host).is_null() {
+                // refused: undo and float
+                SetWindowLongPtrW(me, GWL_STYLE, st);
+                DestroyWindow(host);
+                HOST.store(0, Ordering::SeqCst);
+                return false;
+            }
+        }
+        SetWindowPos(host, HWND_TOP, pt.x, pt.y, ww, wh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(me, std::ptr::null_mut(), 0, 0, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        true
+    }
+
+    /// Back to a floating window (Settings > Placement, or "info only" over a fullscreen app).
+    unsafe fn undock(me: HWND) {
+        let host = HOST.swap(0, Ordering::SeqCst) as HWND;
+        release(me);
+        if !host.is_null() && IsWindow(host) != 0 {
+            DestroyWindow(host);
+        }
+    }
+
+    /// Hide while docked (idle / Settings): the host goes, the player stays inside it.
+    unsafe fn hide_docked() {
+        let host = HOST.load(Ordering::SeqCst) as HWND;
+        if !host.is_null() && IsWindowVisible(host) != 0 {
+            ShowWindow(host, SW_HIDE);
+        }
+    }
+
+    /// Waits up to `ms`, handling the host window's messages meanwhile.
+    fn pump(ms: u32) {
+        unsafe {
+            let end = Instant::now() + Duration::from_millis(ms as u64);
+            loop {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, left.as_millis() as u32, QS_ALLINPUT);
+            }
+        }
+    }
+
+    /// The player window: remembered (once it's inside the taskbar it isn't a top-level window,
+    /// so FindWindow can't see it any more), else found by its title.
+    fn find_me(title: &[u16]) -> HWND {
+        // (title: the window title as UTF-16 with its trailing 0)
+        unsafe {
+            let known = ME.load(Ordering::SeqCst) as HWND;
+            if !known.is_null() && IsWindow(known) != 0 {
+                let mut buf = [0u16; 64];
+                let n = GetWindowTextW(known, buf.as_mut_ptr(), 64).max(0) as usize;
+                if String::from_utf16_lossy(&buf[..n]) == super::TITLE {
+                    return known;
+                }
+            }
+            FindWindowW(std::ptr::null(), title.as_ptr())
+        }
+    }
+
     pub fn watch(sh: TbShared, ctx: egui::Context) {
         let title = w(super::TITLE);
         let notify_cls = w("TrayNotifyWnd");
@@ -747,12 +957,17 @@ mod win {
         let mut cand: Option<(bool, bool, usize)> = None;
         let mut cand_n = 0u32;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            pump(250);
             let cfg = sh.cfg.lock().unwrap().clone();
             unsafe {
-                let me = FindWindowW(std::ptr::null(), title.as_ptr());
+                let me = find_me(&title);
                 if me.is_null() {
                     last = None;
+                    // the player was switched off: nothing left inside the taskbar
+                    let host = HOST.swap(0, Ordering::SeqCst) as HWND;
+                    if !host.is_null() && IsWindow(host) != 0 {
+                        DestroyWindow(host);
+                    }
                     continue;
                 }
                 ME.store(me as isize, Ordering::SeqCst);
@@ -806,23 +1021,26 @@ mod win {
                 let idle = super::nothing_playing(&sh, &play);
                 let fs = mode != "normal" && fullscreen_on(mon, me);
                 let info = fs && (mode == "info" || mode == "other");
+                // inside the taskbar unless floating is asked for, or showing "info only" on top
+                // of a fullscreen app (the taskbar itself is hidden then)
+                let docked = cfg.tb_dock != "float" && !info;
                 // the taskbar slides away for a moment while a game / video goes fullscreen or back:
                 // stay where we are instead of blinking out (unless the taskbar is set to auto-hide)
-                if slid_away && !info && !taskbar_autohides() && last.map(|l| l.4).unwrap_or(false) {
+                if !docked && slid_away && !info && !taskbar_autohides() && last.map(|l| l.4).unwrap_or(false) {
                     continue;
                 }
                 let hide = !cfg.tb_on
                     || !wide
                     || scale < 1
-                    || (slid_away && !info)
-                    || (fs && mode == "hide")
+                    || (slid_away && !info && !docked)
+                    || (fs && mode == "hide" && !docked)
                     || (idle && cfg.tb_idle == "hide")
                     || (cfg.tb_show_when == "hidden" && !crate::desktop::HIDDEN.load(Ordering::SeqCst))
-                    || (!info && last.map(|l| l.4 && shell_popup_over([l.0, l.1, l.2, l.3])).unwrap_or(false));
+                    || (!info && !docked && last.map(|l| l.4 && shell_popup_over([l.0, l.1, l.2, l.3])).unwrap_or(false));
                 let want = (hide, info, idx);
                 // coming back to a taskbar after a fullscreen app (or from hidden): wait until that
                 // taskbar is actually back on screen, so the player arrives together with it
-                if !hide && !info && applied.map(|a| a.0 || a.1 || a.2 != idx).unwrap_or(false) && !bar_shown(bar, me, &br) {
+                if !docked && !hide && !info && applied.map(|a| a.0 || a.1 || a.2 != idx).unwrap_or(false) && !bar_shown(bar, me, &br) {
                     continue;
                 }
                 if last.is_some() && applied.is_some() && applied != Some(want) {
@@ -844,7 +1062,9 @@ mod win {
                         u.pressed = None;
                         u.pending_text_click = None;
                     }
-                    if last.map(|l| l.4).unwrap_or(true) {
+                    if HOST.load(Ordering::SeqCst) != 0 {
+                        hide_docked();
+                    } else if last.map(|l| l.4).unwrap_or(true) {
                         ShowWindowAsync(me, SW_HIDE);
                     }
                     last = Some((0, 0, 0, 0, false));
@@ -872,6 +1092,32 @@ mod win {
                     (x.clamp(br.left, (br.right - ww).max(br.left)), br.top + (h - wh) / 2)
                 };
                 let now = (x, y, ww, wh, true);
+                if docked {
+                    let host = HOST.load(Ordering::SeqCst) as HWND;
+                    let placed = !host.is_null()
+                        && HOST_BAR.load(Ordering::SeqCst) == bar as isize
+                        && GetParent(me) == host
+                        && IsWindowVisible(host) != 0
+                        && rect(host).map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)) == Some((x, y, ww, wh));
+                    if !placed || last != Some(now) {
+                        *sh.moved_at.lock().unwrap() = Some(Instant::now());
+                        if dock(me, bar, x, y, ww, wh) {
+                            ctx.request_repaint_of(super::id());
+                            last = Some(now);
+                            continue;
+                        }
+                        // Windows refused: float like before
+                        log("couldn't go inside the taskbar: floating");
+                        sh.cfg.lock().unwrap().tb_dock = "float".into();
+                    } else {
+                        // the taskbar's own content can come forward on Windows 11
+                        SetWindowPos(host, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+                        continue;
+                    }
+                } else if HOST.load(Ordering::SeqCst) != 0 {
+                    undock(me);
+                    last = None;
+                }
                 // Windows may resize/move us on its own (DPI change when crossing monitors, Explorer restart):
                 // compare with where the window really is, not just with what we asked last time
                 let real = rect(me).map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top));

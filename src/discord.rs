@@ -128,7 +128,8 @@ fn join_secret(p: &Play) -> Option<String> {
 
 /// `level` = how careful to be: if Discord refuses an activity, the next one leaves out the newer
 /// extras (0: everything, 1: no Join, 2: no links, 3: bare minimum with the SpoX icon only).
-fn activity(p: &Play, link: &str, party: Option<&str>, level: u8) -> Option<Value> {
+/// `show` = what the member list says after "Listening to": "spox", "song" or "artist".
+fn activity(p: &Play, link: &str, party: Option<&str>, level: u8, show: &str) -> Option<Value> {
     let t = p.track.as_ref()?;
     if !p.is_active || !(p.status == "playing" || p.status == "paused" || p.status == "buffering") {
         return None;
@@ -137,8 +138,8 @@ fn activity(p: &Play, link: &str, party: Option<&str>, level: u8) -> Option<Valu
     let song = spotify_link(&t.uri).unwrap_or_else(|| link.to_string());
     let mut a = json!({
         "type": 2,
-        // member list: "Listening to SpoX"
-        "status_display_type": 0,
+        // member list: "Listening to SpoX" (0), "... to <artist>" (1) or "... to <song>" (2)
+        "status_display_type": match show { "song" => 2, "artist" => 1, _ => 0 },
         "details": clamp(&t.name),
         "details_url": song,
         "state": clamp(&if p.status == "paused" { format!("Paused \u{b7} {}", t.artists) } else { t.artists.clone() }),
@@ -163,12 +164,15 @@ fn activity(p: &Play, link: &str, party: Option<&str>, level: u8) -> Option<Valu
             }
         }
     }
+    // Discord takes either buttons or Join, never both ("secrets cannot currently be sent with
+    // buttons"): with Join on (and playing) the Join button replaces these two
+    let joining = party.is_some() && level == 0 && p.status != "paused";
     // "Listen along" for everyone: one click opens the same song in Spotify
     let mut buttons = vec![json!({ "label": "Listen on Spotify", "url": song })];
     if link.starts_with("https://") {
         buttons.push(json!({ "label": "Get SpoX", "url": link }));
     }
-    if level < 3 {
+    if level < 3 && !joining {
         a["buttons"] = Value::Array(buttons);
     }
     if p.status != "paused" && t.duration_ms > 0 {
@@ -176,11 +180,9 @@ fn activity(p: &Play, link: &str, party: Option<&str>, level: u8) -> Option<Valu
         a["timestamps"] = json!({ "start": start, "end": start + t.duration_ms as i64 });
     }
     // Join (friends with SpoX): party + join secret
-    if let (Some(id), Some(secret), true) = (party, join_secret(p), level == 0) {
-        if p.status != "paused" {
-            a["party"] = json!({ "id": id, "size": [1, 10] });
-            a["secrets"] = json!({ "join": secret });
-        }
+    if let (Some(id), Some(secret), true) = (party, join_secret(p), joining) {
+        a["party"] = json!({ "id": id, "size": [1, 10] });
+        a["secrets"] = json!({ "join": secret });
     }
     Some(a)
 }
@@ -265,7 +267,7 @@ impl Conn {
                     let l = level.fetch_add(1, Ordering::SeqCst);
                     log(&format!("refused (level {}): {}", l, v["data"]["message"].as_str().unwrap_or("?")));
                 }
-                _ if v["cmd"] == "SET_ACTIVITY" => log("showing on your profile"),
+                _ if v["cmd"] == "SET_ACTIVITY" => log(if v["data"].is_null() { "connected (nothing playing)" } else { "showing on your profile" }),
                 _ => {}
             }
         }
@@ -303,14 +305,15 @@ pub fn start(cfg: Shared, live: Arc<Mutex<Play>>, solo: Sender<String>) {
             let no_join = Arc::new(AtomicU8::new(0));
             let mut tried_level = 0u8;
             let mut last_try = Instant::now() - Duration::from_secs(60);
-            let mut last_sent: Option<(String, String, i64, bool)> = None; // uri, status, start time, joinable
+            let mut last_sent: Option<(String, String, i64, bool, String)> = None; // uri, status, start time, joinable, look
+            let mut paused_since: Option<Instant> = None;
             let mut last_send_at = Instant::now() - Duration::from_secs(60);
             let mut registered = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
-                let (on, allow_join) = {
+                let (on, allow_join, show, hide_paused) = {
                     let c = cfg.lock().unwrap();
-                    (c.discord, c.discord_join)
+                    (c.discord, c.discord_join, c.discord_show.clone(), c.discord_paused_min)
                 };
                 if !on || APP_ID.is_empty() {
                     if let Some(mut c) = conn.take() {
@@ -340,16 +343,25 @@ pub fn start(cfg: Shared, live: Arc<Mutex<Play>>, solo: Sender<String>) {
                     }
                 }
                 let c = conn.as_mut().unwrap();
-                let play = live.lock().unwrap().clone();
+                let mut play = live.lock().unwrap().clone();
+                // paused for a while: nothing on your profile until the music starts again
+                if play.status == "paused" {
+                    let t = *paused_since.get_or_insert_with(Instant::now);
+                    if hide_paused > 0 && t.elapsed() > Duration::from_secs(hide_paused as u64 * 60) {
+                        play.track = None;
+                    }
+                } else {
+                    paused_since = None;
+                }
                 let level = no_join.load(Ordering::SeqCst).min(3);
                 let joinable = allow_join && level == 0;
                 let key = play.track.as_ref().map(|t| {
                     let start = if play.status == "paused" { 0 } else { now_ms() - play.position(now_ms()) as i64 };
-                    (t.uri.clone(), play.status.clone(), start, joinable)
+                    (t.uri.clone(), play.status.clone(), start, joinable, show.clone())
                 });
-                // only resend on a real change (song, play/pause, a seek of more than 3 s, Join on/off)
+                // only resend on a real change (song, play/pause, a seek of more than 3 s, Join on/off, look)
                 let mut changed = match (&key, &last_sent) {
-                    (Some(k), Some(l)) => k.0 != l.0 || k.1 != l.1 || (k.2 - l.2).abs() > 3000 || k.3 != l.3,
+                    (Some(k), Some(l)) => k.0 != l.0 || k.1 != l.1 || (k.2 - l.2).abs() > 3000 || k.3 != l.3 || k.4 != l.4,
                     (None, None) => false,
                     _ => true,
                 };
@@ -361,7 +373,7 @@ pub fn start(cfg: Shared, live: Arc<Mutex<Play>>, solo: Sender<String>) {
                 if !changed || last_send_at.elapsed() < Duration::from_secs(4) {
                     continue;
                 }
-                let act = activity(&play, LINK, joinable.then_some(party_id.as_str()), level);
+                let act = activity(&play, LINK, joinable.then_some(party_id.as_str()), level, &show);
                 let msg = json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": act}, "nonce": nonce()});
                 if write_frame(&mut c.p, 1, &msg).is_ok() {
                     last_sent = key;
@@ -387,5 +399,16 @@ fn log(line: &str) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         let _ = writeln!(f, "{} {}", now_ms(), line);
+    }
+}
+
+/// Opens Discord at Settings > Connections, where Spotify's own status ("Display Spotify as your
+/// status") can be switched off: that one comes from your Spotify account, not from SpoX or
+/// Soloist, and Discord shows it before SpoX's.
+pub fn open_connections() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd").args(["/c", "start", "", "discord://-/settings/connections"]).creation_flags(0x0800_0000).spawn();
     }
 }

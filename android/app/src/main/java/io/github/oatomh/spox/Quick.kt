@@ -12,11 +12,12 @@ object Quick {
 
     private fun trackUri(ctx: Context) = Engine.get(ctx).now.track?.uri
 
-    /** Liked? Cached; asks Spotify when the song changes or every 30 s, then redraws the player. */
+    /** Liked? Cached; asks Spotify when the song changes or every 10 minutes (each request uses the
+     *  Client ID's Spotify allowance, shared with the PC), then redraws the player. */
     fun liked(ctx: Context): Boolean? {
         val uri = trackUri(ctx) ?: return null
         val now = System.currentTimeMillis()
-        if (uri != likedFor || now - likedAt > 30_000) {
+        if (uri != likedFor || now - likedAt > 600_000) {
             if (uri != likedFor) liked = null
             likedFor = uri; likedAt = now
             thread { runCatching {

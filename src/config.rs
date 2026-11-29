@@ -106,6 +106,16 @@ pub struct Config {
     pub vis_style: String,
     pub dev_mode: bool,
     pub discord_join: bool,
+    /// what Discord's member list shows after "Listening to": "spox", "song" or "artist"
+    pub discord_show: String,
+    /// "pixel" (the skin's font.png), "monocraft" or "custom" (a font in %APPDATA%\SpoX\fonts)
+    pub font: String,
+    /// taskbar player: "inside" the taskbar (part of it) or "float" (an always-on-top window over it)
+    pub tb_dock: String,
+    /// line along the bottom of the taskbar player: "progress", "volume" or "off"
+    pub tb_bar: String,
+    /// take the song off Discord after this many minutes paused (0 = never)
+    pub discord_paused_min: u32,
     pub auto_update: bool,
     pub hide_tray_with_player: bool,
     pub profile_name: String,
@@ -193,7 +203,12 @@ impl Default for Config {
             tb_add_btn: true,
             vis_style: "bars".into(),
             dev_mode: false,
-            discord_join: true,
+            discord_join: false,
+            discord_show: "spox".into(),
+            font: "pixel".into(),
+            tb_dock: "inside".into(),
+            tb_bar: "progress".into(),
+            discord_paused_min: 5,
             auto_update: true,
             hide_tray_with_player: true,
             profile_name: String::new(),
@@ -205,7 +220,7 @@ impl Default for Config {
             text_style: "normal".into(),
             color_over: Default::default(),
             sorts: Default::default(),
-            cfg_version: 6,
+            cfg_version: 7,
             color_hue: 0,
             installed_asked: false,
         }
@@ -237,6 +252,14 @@ impl Config {
                     if c.tb_fullscreen == "info" {
                         c.tb_fullscreen = "other".into();
                     }
+                }
+                // v0.15: Join and the buttons can't be shown together (Discord refused every Join),
+                // so Join is opt-in now and the "Listen on Spotify" / "Get SpoX" buttons show
+                if c.cfg_version < 7 {
+                    c.cfg_version = 7;
+                    c.discord_join = false;
+                    // the old volume bar setting becomes the new bottom line setting
+                    c.tb_bar = if c.tb_volume_bar { "volume".into() } else { "progress".into() };
                 }
                 if c.collapse_anim == "fly" {
                     c.collapse_anim = "tv".into();
