@@ -120,7 +120,6 @@ Each friend needs:
 
 ## New in v0.15 (Windows + Android)
 
-- **Taskbar player inside the taskbar (test):** *Settings → Taskbar player → Placement → inside taskbar (test)* makes the player part of the taskbar instead of a window floating over it (moves with an auto-hiding taskbar, hides under fullscreen apps by itself, never flickers). It's off by default while it's being tested: on some PCs the player stays invisible there. Explorer restarting is handled.
 - **Taskbar player extras:** a song-progress line under the text (or volume, or nothing: *Line under the song*), the time (1:23 / 3:45) while you hover the song, and **live lyrics** as the second line (*Second line → live lyrics*).
 - **Fonts** (Settings → Look → Font): *SpoX pixel*, *Monocraft* (Minecraft-style, built in) or **your own font**: put a .ttf / .otf in `%APPDATA%\SpoX\fonts` (PC) or pick one (phone). Titles in Greek, Cyrillic, Japanese, Chinese, Korean, Thai, Arabic... now show properly instead of `?`.
 - **Ctrl+Alt hotkeys** (PC): Space play/pause, ← → previous/next, ↑ ↓ volume, Enter like, Home show/hide SpoX. They work from any app; turn them off in Settings → General.

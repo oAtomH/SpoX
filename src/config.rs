@@ -111,7 +111,8 @@ pub struct Config {
     /// "pixel" (the skin's font.png), "monocraft" or "custom" (a font in %APPDATA%\SpoX\fonts)
     pub font: String,
     /// taskbar player: "float" (an always-on-top window over the taskbar) or "inside" (part of
-    /// the taskbar itself; a test option for now)
+    /// the taskbar itself). "inside" is only in config.json: Windows 11 draws its taskbar over
+    /// windows put inside it, so the player stayed invisible there (tested on 0.15.1)
     pub tb_dock: String,
     /// line along the bottom of the taskbar player: "progress", "volume" or "off"
     pub tb_bar: String,

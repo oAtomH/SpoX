@@ -3365,7 +3365,7 @@ impl App {
             ("Always on top".into(), onoff(c.always_on_top), 5),
             ("Ctrl+Alt hotkeys".into(), if !c.hotkeys { "off".to_string() } else {
                 let ok = crate::desktop::HOTKEYS_OK.load(std::sync::atomic::Ordering::SeqCst);
-                if ok == crate::desktop::HOTKEYS.len() || !cfg!(windows) { "on".to_string() } else { format!("on ({} taken by other apps)", crate::desktop::HOTKEYS.len() - ok) }
+                if ok == crate::desktop::HOTKEYS.len() || !cfg!(windows) { "on".to_string() } else { format!("on ({} taken)", crate::desktop::HOTKEYS.len() - ok) }
             }, 56),
             ("Window size".into(), format!("{}x", c.scale), 6),
             ("Look".into(), String::new(), 0),
@@ -3396,7 +3396,7 @@ impl App {
             ("Last.fm scrobbling".into(), if c.lastfm_sk.is_empty() { "connect...".into() } else { c.lastfm_user.clone() }, 23),
             ("Taskbar player".into(), String::new(), 0),
             ("Show on taskbar".into(), onoff(c.tb_on), 30),
-            ("Placement".into(), if c.tb_dock == "float" { "floating on top" } else { "inside taskbar (test)" }.into(), 48),
+            // ("inside the taskbar" stays a config-only test: on Windows 11 the taskbar draws over it)
             ("Monitor".into(), match c.tb_monitor.as_str() { "main" => "main".to_string(), "follow" => "follow active window".to_string(), n => format!("monitor {}", n) }, 41),
             ("Position".into(), match c.tb_pos.as_str() { "left" => format!("left side (+{}px)", c.tb_left_offset), "custom" => format!("custom ({}px)", c.tb_offset), _ => "next to tray".to_string() }, 31),
             ("Left side offset (Ctrl+scroll)".into(), format!("{}px", c.tb_left_offset), 42),
