@@ -118,6 +118,16 @@ Each friend needs:
 - Tray mode, global media keys and launch on startup.
 
 
+## New in v0.15 (Windows + Android)
+
+- **Taskbar player lives inside the taskbar** (Windows): it's part of the taskbar now, not a window floating over it. It moves with an auto-hiding taskbar, hides under fullscreen apps by itself, Start / search / the tray overflow open on top of it, and it never flickers fighting the taskbar. *Settings → Taskbar player → Placement → floating on top* brings back the old way. If Explorer restarts, the player moves into the new taskbar.
+- **Taskbar player extras:** a song-progress line under the text (or volume, or nothing: *Line under the song*), the time (1:23 / 3:45) while you hover the song, and **live lyrics** as the second line (*Second line → live lyrics*).
+- **Fonts** (Settings → Look → Font): *SpoX pixel*, *Monocraft* (Minecraft-style, built in) or **your own font**: put a .ttf / .otf in `%APPDATA%\SpoX\fonts` (PC) or pick one (phone). Titles in Greek, Cyrillic, Japanese, Chinese, Korean, Thai, Arabic... now show properly instead of `?`.
+- **Ctrl+Alt hotkeys** (PC): Space play/pause, ← → previous/next, ↑ ↓ volume, Enter like, Home show/hide SpoX. They work from any app; turn them off in Settings → General.
+- **Discord:** the "Listen on Spotify" / "Get SpoX" buttons show again (Discord refused every status that also had Join, so Join is now an opt-in that replaces the buttons). New: *Discord says* "Listening to SpoX / to the song / to the artist", and the song leaves your profile after 5 minutes paused. **Seeing "Listening to Spotify" instead?** That status comes from Discord's own Spotify connection (it shows whatever plays on your Spotify account, Soloist included), not from SpoX: turn off *Discord → Settings → Connections → Spotify → Display Spotify as your status* (*Settings → Discord → Spotify's status on top?* opens that page).
+- **Phone:** *Live lyrics on the phone's player*: the line being sung shows under the title on the lock screen, Now Bar and notification.
+- **Fewer Spotify requests:** likes are checked when a song starts and every 10 minutes (was every 30 s on both PC and phone), so the Client ID's Spotify allowance lasts.
+
 ## New in v0.9 (Windows + Android)
 
 - **SpoX shuffle rebuilt again, properly this time.** Spotify now gets a real playing list from SpoX (20 songs back, 80 ahead), so next / previous work everywhere (headphones, lock screen, car) and going back goes to the song before, not the start of the session. Up next is always about 100 songs, fully planned with the new songs in place; it only grows at the bottom. When the list has been played through, a new shuffled round follows.

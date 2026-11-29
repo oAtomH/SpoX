@@ -280,6 +280,9 @@ impl App {
         }
         let tb_shared = Some(crate::tb::new_shared(skin.clone(), solo.live.clone(), solo.cmd.clone(), web.clone(), cfg.clone()));
         crate::discord::start(cfg.clone(), solo.live.clone(), solo.cmd.clone());
+        if !demo {
+            crate::desktop::start_hotkeys(cfg.clone(), solo.cmd.clone(), solo.live.clone(), ctx.clone());
+        }
         crate::update::start(cfg.clone(), tx.clone());
         crate::desktop::start_pacer(ctx.clone(), &crate::desktop::PACE_MS, egui::ViewportId::ROOT);
         if !demo {
@@ -493,6 +496,8 @@ impl App {
             }
             "settings" => {
                 self.settings = true;
+                // SPOX_DEMO_SCROLL=<rows>: start further down the list (screenshots)
+                self.settings_scroll = std::env::var("SPOX_DEMO_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
             }
             "lab" => {
                 self.settings = true;
@@ -3358,6 +3363,10 @@ impl App {
             ("Start with Windows".into(), onoff(c.start_with_windows), 3),
             ("Start hidden in tray".into(), onoff(c.start_in_tray), 4),
             ("Always on top".into(), onoff(c.always_on_top), 5),
+            ("Ctrl+Alt hotkeys".into(), if !c.hotkeys { "off".to_string() } else {
+                let ok = crate::desktop::HOTKEYS_OK.load(std::sync::atomic::Ordering::SeqCst);
+                if ok == crate::desktop::HOTKEYS.len() || !cfg!(windows) { "on".to_string() } else { format!("on ({} taken by other apps)", crate::desktop::HOTKEYS.len() - ok) }
+            }, 56),
             ("Window size".into(), format!("{}x", c.scale), 6),
             ("Look".into(), String::new(), 0),
             ("Visualizer".into(), format!("{}{}", if c.vis_style == "mirror" { "mirror" } else { "bars" }, if c.vis_on { "" } else { " (frozen)" }), 10),
@@ -3414,6 +3423,7 @@ impl App {
                 43,
             ),
             ("Dim when paused".into(), onoff(c.tb_paused_dim), 44),
+            ("Second line".into(), if c.tb_line2 == "lyrics" { "live lyrics (else artist)" } else { "artist" }.into(), 57),
             ("Line under the song".into(), match c.tb_bar.as_str() { "volume" => "volume", "off" => "off", _ => "song progress" }.into(), 45),
             ("Show".into(), if c.tb_show_when == "hidden" { "only when SpoX is hidden" } else { "always" }.into(), 46),
             ("Over fullscreen apps".into(), match c.tb_fullscreen.as_str() { "hide" => "hide", "normal" => "stay", "info" => "info only", _ => "move to other monitor" }.into(), 34),
@@ -3434,7 +3444,7 @@ impl App {
             }, 79),
             // Discord shows the Spotify account's own status first: that one is Discord's
             // Spotify connection (it shows whatever plays on the account, Soloist too)
-            ("Spotify's own status on top?".into(), "turn off in Discord...".into(), 9),
+            ("Spotify's status on top?".into(), "open Discord...".into(), 9),
             ("App".into(), String::new(), 0),
             ("Update automatically".into(), onoff(c.auto_update), 63),
             ("Check for updates".into(), { let u = crate::update::status(); if u.is_empty() { "check now".into() } else { u } }, 96),
@@ -3661,6 +3671,8 @@ impl App {
                 44 => c.tb_paused_dim = !c.tb_paused_dim,
                 45 => c.tb_bar = cycle(&c.tb_bar, &["progress", "volume", "off"]),
                 48 => c.tb_dock = cycle(&c.tb_dock, &["inside", "float"]),
+                56 => c.hotkeys = !c.hotkeys,
+                57 => c.tb_line2 = cycle(&c.tb_line2, &["artist", "lyrics"]),
                 46 => c.tb_show_when = cycle(&c.tb_show_when, &["always", "hidden"]),
                 47 => c.discord = !c.discord,
                 78 => c.discord_join = !c.discord_join,
@@ -4362,6 +4374,15 @@ impl eframe::App for App {
             {
                 self.ctx.request_repaint_of(crate::tb::id());
             }
+            // synced lyrics for the taskbar player's second line
+            let want = self.lyrics.as_ref().filter(|l| l.synced && !l.lines.is_empty()).map(|l| (self.lyrics_uri.as_str(), l.lines.len(), self.lyric_offset));
+            let mut cur = t.lyrics.lock().unwrap();
+            let have = cur.as_ref().map(|(u, l, o)| (u.as_str(), l.len(), *o));
+            if want != have {
+                *cur = self.lyrics.as_ref().filter(|l| l.synced && !l.lines.is_empty()).map(|l| (self.lyrics_uri.clone(), Arc::new(l.lines.clone()), self.lyric_offset));
+                drop(cur);
+                self.ctx.request_repaint_of(crate::tb::id());
+            }
         }
         self.note_history();
         // likes change on other devices too: ask again now and then while something plays. Every
@@ -4378,6 +4399,19 @@ impl eframe::App for App {
         for a in pending {
             if a == "hide" && !crate::desktop::HIDDEN.load(std::sync::atomic::Ordering::SeqCst) {
                 self.start_collapse(true);
+            }
+            // global hotkeys
+            if a == "like" {
+                self.toggle_like();
+                self.ctx.request_repaint_of(crate::tb::id());
+            }
+            if a == "volume_shown" {
+                self.play.volume = self.solo.live.lock().unwrap().volume;
+                if let Some(t) = &self.tb {
+                    crate::tb::show_volume(t);
+                    crate::tb::osd(t, &format!("Volume {}%", self.play.volume));
+                    self.ctx.request_repaint_of(crate::tb::id());
+                }
             }
         }
         // actions coming from the taskbar player

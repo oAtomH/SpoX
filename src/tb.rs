@@ -42,6 +42,8 @@ pub struct Shared_ {
     /// Number of taskbars (= monitors with a taskbar), counted by the watcher.
     pub monitors: std::sync::atomic::AtomicUsize,
     paused_since: Mutex<Option<Instant>>,
+    /// Synced lyrics of the playing song (set by the main window): song uri, lines, timing nudge.
+    pub lyrics: Mutex<Option<(String, Arc<Vec<(u64, String)>>, i64)>>,
     /// When the watcher last moved / resized / showed the window: clicks right after are ignored
     /// (the buttons may have moved under the mouse).
     moved_at: Mutex<Option<Instant>>,
@@ -59,7 +61,8 @@ struct UiState {
     pending_text_click: Option<Instant>,
     osd: Option<(String, Instant)>,
     vol_shown: Option<Instant>,
-    t0: Instant,
+    /// text of each line and since when it shows (for the scrolling)
+    since: [(String, Instant); 2],
 }
 
 pub type TbShared = Arc<Shared_>;
@@ -73,7 +76,7 @@ pub fn new_shared(skin: Arc<Skin>, live: Arc<Mutex<Play>>, solo: Sender<String>,
         cfg,
         liked: Mutex::new((String::new(), false)),
         art: Mutex::new(ArtState::default()),
-        ui: Mutex::new(UiState { pressed: None, pending_text_click: None, osd: None, vol_shown: None, t0: Instant::now() }),
+        ui: Mutex::new(UiState { pressed: None, pending_text_click: None, osd: None, vol_shown: None, since: [(String::new(), Instant::now()), (String::new(), Instant::now())] }),
         idle_icon: AtomicBool::new(false),
         fs_info: AtomicBool::new(false),
         app_actions: Mutex::new(Vec::new()),
@@ -81,6 +84,7 @@ pub fn new_shared(skin: Arc<Skin>, live: Arc<Mutex<Play>>, solo: Sender<String>,
         in_list: std::sync::atomic::AtomicU8::new(0),
         monitors: std::sync::atomic::AtomicUsize::new(1),
         paused_since: Mutex::new(None),
+        lyrics: Mutex::new(None),
         moved_at: Mutex::new(None),
     })
 }
@@ -340,7 +344,25 @@ pub fn ui(sh: &TbShared, ctx: &egui::Context) {
             (None, Some(t)) if hover_text && t.duration_ms > 0 => {
                 (t.name.clone(), format!("{} / {}", clock(play.position(now_ms())), clock(t.duration_ms as f64)))
             }
-            (None, Some(t)) => (t.name.clone(), t.artists.clone()),
+            (None, Some(t)) => {
+                // second line: the line being sung (Settings > Second line), else the artist
+                let sung = (cfg.tb_line2 == "lyrics").then(|| sh.lyrics.lock().unwrap().clone()).flatten().filter(|l| l.0 == t.uri).and_then(|(_, lines, nudge)| {
+                    let pos = play.position(now_ms()) + 250.0 + nudge as f64;
+                    let i = lines.iter().rposition(|(at, _)| (*at as f64) <= pos);
+                    if playing {
+                        // wake up for the next line
+                        if let Some((at, _)) = lines.get(i.map(|i| i + 1).unwrap_or(0)) {
+                            let wait = (*at as f64 - pos).max(50.0) as u64;
+                            ctx.request_repaint_after(Duration::from_millis(wait.min(5000)));
+                        }
+                    }
+                    i.map(|i| lines[i].1.clone())
+                });
+                match sung {
+                    Some(line) => (t.name.clone(), if line.trim().is_empty() { "\u{266a}".to_string() } else { line }),
+                    None => (t.name.clone(), t.artists.clone()),
+                }
+            }
             (None, None) => ("SpoX".into(), "Nothing playing".into()),
         };
         if hover_text && playing {
@@ -359,8 +381,16 @@ pub fn ui(sh: &TbShared, ctx: &egui::Context) {
             let y0 = ((ah - block) / 2.0).floor().max(0.0);
             // no status icon: the play/pause button already says it
             let x1 = 0.0;
-            let el = sh.ui.lock().unwrap().t0.elapsed().as_secs_f32();
-            let marquee = |text: &str, x: f32, y: f32, col: Color32| -> bool {
+            // scrolling starts over whenever a line's text changes (new song, next lyric line)
+            let since = |text: &str, slot: usize| -> f32 {
+                let mut u = sh.ui.lock().unwrap();
+                let e = &mut u.since[slot];
+                if e.0 != text {
+                    *e = (text.to_string(), Instant::now());
+                }
+                e.1.elapsed().as_secs_f32()
+            };
+            let marquee = |text: &str, x: f32, y: f32, col: Color32, el: f32| -> bool {
                 let avail = aw - x;
                 let cp = clip.with_clip_rect(Rect::from_min_max(Pos2::new(to.x + x * ts, area.min.y), area.max));
                 let w = f.width(text);
@@ -378,11 +408,11 @@ pub fn ui(sh: &TbShared, ctx: &egui::Context) {
                 true
             };
             if two {
-                animate |= marquee(&l1, x1, y0 + 2.0, c1);
-                animate |= marquee(&l2, 0.0, y0 + 12.0, c2);
+                animate |= marquee(&l1, x1, y0 + 2.0, c1, since(&l1, 0));
+                animate |= marquee(&l2, 0.0, y0 + 12.0, c2, since(&l2, 1));
             } else {
                 let line = if l2.is_empty() { l1.clone() } else { format!("{}  \u{b7}  {}", l1, l2) };
-                animate |= marquee(&line, x1, y0 + 2.0, c1);
+                animate |= marquee(&line, x1, y0 + 2.0, c1, since(&line, 0));
             }
         }
         // a line along the bottom of the text area: how far into the song (or the volume). The

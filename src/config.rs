@@ -114,6 +114,10 @@ pub struct Config {
     pub tb_dock: String,
     /// line along the bottom of the taskbar player: "progress", "volume" or "off"
     pub tb_bar: String,
+    /// Ctrl+Alt hotkeys that work from any app
+    pub hotkeys: bool,
+    /// taskbar player's second line: "artist" or "lyrics" (the line being sung)
+    pub tb_line2: String,
     /// take the song off Discord after this many minutes paused (0 = never)
     pub discord_paused_min: u32,
     pub auto_update: bool,
@@ -208,6 +212,8 @@ impl Default for Config {
             font: "pixel".into(),
             tb_dock: "inside".into(),
             tb_bar: "progress".into(),
+            hotkeys: true,
+            tb_line2: "artist".into(),
             discord_paused_min: 5,
             auto_update: true,
             hide_tray_with_player: true,

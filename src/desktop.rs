@@ -463,3 +463,100 @@ mod output_tests {
         assert_eq!(super::output_kind("Headset (Galaxy Buds2 Pro Hands-Free AG Audio)"), "bt");
     }
 }
+
+// ---------------- global hotkeys ----------------
+
+/// Keys that work from anywhere in Windows (Settings > General > Hotkeys). Ctrl+Alt plus:
+/// Space play/pause, Left/Right previous/next, Up/Down volume, Enter like, Home show/hide SpoX.
+/// No letters: Ctrl+Alt is AltGr on many keyboards, and AltGr + a letter types accented letters.
+/// A key another app already took is skipped (Windows gives each one to one app only).
+pub const HOTKEYS: [(&str, &str); 7] = [
+    ("Ctrl+Alt+Space", "play / pause"),
+    ("Ctrl+Alt+Right", "next song"),
+    ("Ctrl+Alt+Left", "previous song"),
+    ("Ctrl+Alt+Up", "volume up"),
+    ("Ctrl+Alt+Down", "volume down"),
+    ("Ctrl+Alt+Enter", "like song"),
+    ("Ctrl+Alt+Home", "show / hide SpoX"),
+];
+
+/// How many of the hotkeys Windows gave SpoX (shown in Settings).
+pub static HOTKEYS_OK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn start_hotkeys(cfg: crate::config::Shared, solo: Sender<String>, live: Arc<Mutex<Play>>, ctx: egui::Context) {
+    #[cfg(windows)]
+    std::thread::Builder::new()
+        .name("hotkeys".into())
+        .spawn(move || unsafe {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, PeekMessageW, MSG, PM_REMOVE, QS_ALLINPUT, WM_HOTKEY};
+            // VK_SPACE, VK_RIGHT, VK_LEFT, VK_UP, VK_DOWN, VK_RETURN, VK_HOME
+            let vks: [u32; 7] = [0x20, 0x27, 0x25, 0x26, 0x28, 0x0D, 0x24];
+            let mut on = false;
+            loop {
+                let want = cfg.lock().unwrap().hotkeys;
+                if want != on {
+                    on = want;
+                    let mut ok = 0;
+                    for (i, vk) in vks.iter().enumerate() {
+                        if on {
+                            if RegisterHotKey(std::ptr::null_mut(), i as i32 + 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, *vk) != 0 {
+                                ok += 1;
+                            }
+                        } else {
+                            UnregisterHotKey(std::ptr::null_mut(), i as i32 + 1);
+                        }
+                    }
+                    HOTKEYS_OK.store(ok, Ordering::SeqCst);
+                }
+                // wait for a key (checking the setting again every second)
+                let mut msg: MSG = std::mem::zeroed();
+                if PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 1000, QS_ALLINPUT);
+                    continue;
+                }
+                if msg.message != WM_HOTKEY {
+                    continue;
+                }
+                match msg.wParam {
+                    1 => {
+                        let _ = solo.send("__toggle__".into());
+                    }
+                    2 => {
+                        let _ = solo.send(command("skip_next"));
+                    }
+                    3 => {
+                        let _ = solo.send(command("skip_prev"));
+                    }
+                    4 | 5 => {
+                        let v = {
+                            let mut p = live.lock().unwrap();
+                            let v = (p.volume as i32 + if msg.wParam == 4 { 5 } else { -5 }).clamp(0, 100);
+                            p.volume = v as _;
+                            v
+                        };
+                        let _ = solo.send(command_with("set_volume", "volume", json!(v)));
+                        PENDING.lock().unwrap().push("volume_shown");
+                        ctx.request_repaint();
+                    }
+                    6 => {
+                        PENDING.lock().unwrap().push("like");
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    7 => {
+                        if is_hidden() {
+                            show_window(&ctx);
+                        } else {
+                            request_hide(&ctx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .ok();
+    #[cfg(not(windows))]
+    {
+        let _ = (cfg, solo, live, ctx);
+    }
+}
