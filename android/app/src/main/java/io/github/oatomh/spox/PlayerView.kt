@@ -322,11 +322,29 @@ class PlayerView(ctx: Context) : View(ctx) {
                 Tab.LYRICS -> spr(cv, if (on) "tab_lyrics_on" else "tab_lyrics", cx - 8 * u, iconY, u)
                 Tab.QUEUE -> spr(cv, if (on) "tab_queue_on" else "tab_queue", cx - 8 * u, iconY, u)
                 Tab.LIBRARY -> spr(cv, if (on) "tab_playlist_on" else "tab_playlist", cx - 8 * u, iconY, u)
-                Tab.SETTINGS -> spr(cv, if (on) "btn_menu_down" else "btn_menu", cx - 8 * u, iconY, 2 * u)
+                // signed in: your picture is the Settings tab, like the menu button on the PC
+                Tab.SETTINGS -> if (Web.signedIn) drawPfp(cv, cx - 8 * u, iconY + if (pressed == "tab:SETTINGS") u else 0f, on)
+                    else spr(cv, if (on) "btn_menu_down" else "btn_menu", cx - 8 * u, iconY, 2 * u)
             }
             val lw = tw(t.label, u)
             txt(cv, t.label, cx - floor(lw / 2 / u) * u, iconY + 19 * u, u, if (on) cTitle else cDim)
             hit(w * i, top, w * (i + 1), height.toFloat(), "tab:${t.name}")
+        }
+    }
+
+    /** Your Spotify picture as 14 x 14 pixel art with a 1-pixel outline (16 x 16, the size of the
+     *  other tab icons). The outline lights up on the Settings tab. No picture: a pixel person. */
+    private fun drawPfp(cv: Canvas, x: Float, y: Float, on: Boolean) {
+        box(cv, x, y, 16 * u, 16 * u, if (on) cTitle else skin.color("pfp_outline", cDim))
+        box(cv, x + u, y + u, 14 * u, 14 * u, skin.color("input_bg", cBg))
+        val pic = Web.profilePicture()
+        if (pic != null) cv.drawBitmap(pic, null, RectF(x + u, y + u, x + 15 * u, y + 15 * u), pixelPaint)
+        else {
+            // head + shoulders
+            val c = if (on) cTitle else cDim
+            box(cv, x + 6 * u, y + 3 * u, 4 * u, 5 * u, c)
+            box(cv, x + 5 * u, y + 4 * u, 6 * u, 3 * u, c)
+            box(cv, x + 3 * u, y + 10 * u, 10 * u, 5 * u, c)
         }
     }
 
@@ -349,7 +367,6 @@ class PlayerView(ctx: Context) : View(ctx) {
         // heart and + / - in front of them (Settings → Mini player buttons)
         var left = px
         if (Player.fromEngine && Web.signedIn && miniExtras(context)) {
-            checkLiked()
             val lw = sprW("btn_like", u)
             val lby = top + (h - sprH("btn_like", u)) / 2
             val uri = Player.engineTrackUri()
@@ -448,7 +465,6 @@ class PlayerView(ctx: Context) : View(ctx) {
             spr(cv, if (pressed == "share") "btn_link_down" else "btn_link", width - pad - lw, top, u)
             hit(width - pad - lw - 2 * u, top - 4 * u, width.toFloat(), top + 20 * u, "share")
             if (Web.signedIn) {
-                checkLiked()
                 val lx = width - pad - 2 * lw - 6 * u
                 spr(cv, if (liked == true || pressed == "like") "btn_like_down" else "btn_like", lx, top, u)
                 hit(lx - 2 * u, top - 4 * u, lx + lw + 2 * u, top + 20 * u, "like")
@@ -1293,53 +1309,10 @@ class PlayerView(ctx: Context) : View(ctx) {
 
     // ---- like + share (player header) -----------------------------------------------------
 
-    private var liked: Boolean? = null
-    private var likedFor = ""
-    private var likedAt = 0L
-    @Volatile private var likeBusy = false
-    private var likeWant: Boolean? = null
-    private fun trackId() = Player.engineTrackUri()?.substringAfterLast(':').orEmpty()
-
-    /** Asks Spotify when the song changes, and again every 30 s (you may like it on another device). */
-    private fun checkLiked() {
-        val id = trackId()
-        val now = SystemClock.elapsedRealtime()
-        if (id.isEmpty() || likeBusy || (id == likedFor && now - likedAt < 30_000)) return
-        if (id != likedFor) liked = null
-        likedFor = id
-        likedAt = now
-        kotlin.concurrent.thread { val r = Web.isLiked(id); post { if (likedFor == id && !likeBusy && r != null) { liked = r; invalidate() } } }
-    }
-
-    /** Flips at once; taps while Spotify is still answering are kept (the last one wins). */
-    private fun toggleLike() {
-        val id = trackId()
-        if (id.isEmpty()) return
-        val on = liked != true
-        liked = on
-        likeWant = on
-        if (likeBusy) return
-        likeBusy = true
-        kotlin.concurrent.thread {
-            var sent: Boolean? = null
-            var ok = true
-            while (likeWant != sent) {
-                val want = likeWant ?: break
-                ok = Web.setLiked(id, want)
-                sent = want
-                if (!ok) break
-            }
-            post {
-                likeBusy = false
-                likedAt = SystemClock.elapsedRealtime()
-                if (!ok) {
-                    liked = sent != true
-                    toast("Couldn't change Liked Songs (sign in again in Settings?)")
-                } else toast(if (sent == true) "Saved to Liked Songs" else "Removed from Liked Songs")
-                invalidate()
-            }
-        }
-    }
+    // the heart and + / - live in Quick: the same answer here, in the notification and on the
+    // lock screen (liking it in one place shows in the others at once), and one request for all
+    private val liked: Boolean? get() = Quick.liked(context)
+    private fun toggleLike() = Quick.toggleLike(context)
 
     var onDevices: (() -> Unit)? = null
 
@@ -1349,25 +1322,7 @@ class PlayerView(ctx: Context) : View(ctx) {
     private fun plusList(): String = Smart.listUri.takeIf { Smart.on && it.startsWith("spotify:playlist:") }
         ?: io.github.oatomh.spox.engine.Engine.get(context).now.contextUri
 
-    private fun togglePlaylist() {
-        val ctxUri = plusList()
-        val uri = Player.engineTrackUri() ?: return
-        val inPl = Web.inPlaylist(ctxUri, uri) ?: return
-        val name = (if (Smart.on) Smart.listName else io.github.oatomh.spox.engine.Engine.get(context).now.contextName).ifEmpty { "the playlist" }
-        // the button flips straight away; put back if Spotify says no
-        Web.markInPlaylist(ctxUri, uri, !inPl)
-        invalidate()
-        kotlin.concurrent.thread {
-            val ok = if (inPl) Web.removeFrom(ctxUri, uri) else Web.addTo(ctxUri, uri)
-            post {
-                if (!ok) Web.markInPlaylist(ctxUri, uri, inPl)
-                toast(if (!ok) "Couldn't change $name (is it yours?)" else if (inPl) "Removed from $name" else "Added to $name")
-                invalidate()
-            }
-        }
-    }
-
-    private fun toast(t: String) = say(t)
+    private fun togglePlaylist() = Quick.togglePlaylist(context)
 
     private fun share() {
         val uri = Player.engineTrackUri() ?: return
@@ -1380,7 +1335,7 @@ class PlayerView(ctx: Context) : View(ctx) {
     }
 
     private fun drawSettings(cv: Canvas) {
-        val top = header(cv, "Settings")
+        val top = header(cv, "Settings", if (Web.signedIn) Web.userName() else "")
         drawRows(cv, top, settingsRows().map { (l, v) -> Triple(l, v, "set:$l") }, "", valueRight = true)
     }
 

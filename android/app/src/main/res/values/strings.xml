@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="widget_desc">SpoX pixel player</string>
+    <string name="widget_big_desc">SpoX big player: cover, heart and + / -. Only there while music plays.</string>
 </resources>

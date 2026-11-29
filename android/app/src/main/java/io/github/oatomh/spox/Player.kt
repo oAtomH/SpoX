@@ -88,6 +88,8 @@ object Player {
         Smart.listeners += { main.post { refresh() } }
         // notification + widget follow every change, whether or not Notification access is on
         listen(outputs)
+        // ...and what Spotify answers later (is the song in the playlist: + or - on the lock screen)
+        Web.listeners += { main.post { SpoxNotification.update(app); PlayerWidget.updateAll(app) } }
     }
 
     private fun fromEngineState(): State {

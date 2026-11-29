@@ -43,7 +43,70 @@ object Web {
     val signedIn get() = ::app.isInitialized && prefs.getString("refresh", "").orEmpty().isNotEmpty()
     fun userName() = prefs.getString("name", "").orEmpty()
 
-    fun signOut() { prefs.edit().remove("refresh").remove("access").remove("name").remove("uid").apply(); changed() }
+    fun signOut() {
+        prefs.edit().remove("refresh").remove("access").remove("name").remove("uid").remove("pfp_at").apply()
+        runCatching { pfpFile().delete() }
+        pfp = null; pfpTried = 0
+        changed()
+    }
+
+    // ---- your profile picture: the Settings tab, like the menu button of SpoX on the PC ---------
+
+    /** Pixels across (the tab icon is 16: the picture plus a 1-pixel outline). */
+    private const val PFP = 14
+    @Volatile private var pfp: android.graphics.Bitmap? = null
+    @Volatile private var pfpTried = 0L
+    private fun pfpFile() = java.io.File(app.filesDir, "pfp.img")
+
+    /** Your Spotify picture as small pixel art, or null (none set, or not loaded yet). Shown from
+     *  the phone's own copy at once; Spotify is asked for a newer one once a day. */
+    fun profilePicture(): android.graphics.Bitmap? {
+        if (!signedIn) return null
+        val now = System.currentTimeMillis()
+        if (now - pfpTried > 30 * 60_000) {
+            pfpTried = now
+            thread { runCatching {
+                if (pfp == null) { pfp = pixelPfp(); if (pfp != null) changed() }
+                if (now - prefs.getLong("pfp_at", 0) > 24 * 3600_000L) loadProfile()
+            } }
+        }
+        return pfp
+    }
+
+    private fun pixelPfp(): android.graphics.Bitmap? {
+        val f = pfpFile()
+        if (!f.exists()) return null
+        val src = android.graphics.BitmapFactory.decodeFile(f.path) ?: return null
+        // the middle square, then down to a few pixels
+        val side = minOf(src.width, src.height)
+        val sq = android.graphics.Bitmap.createBitmap(src, (src.width - side) / 2, (src.height - side) / 2, side, side)
+        return android.graphics.Bitmap.createScaledBitmap(sq, PFP, PFP, true)
+    }
+
+    /** Name and picture from Spotify (one request; the picture itself comes from Spotify's image server). */
+    private fun loadProfile() {
+        val me = get("/me") ?: return
+        prefs.edit().putString("name", me.optString("display_name", me.optString("id"))).putString("uid", me.optString("id"))
+            .putLong("pfp_at", System.currentTimeMillis()).apply()
+        // the smallest picture is plenty for 14 pixels
+        val imgs = me.optJSONArray("images")
+        val url = (0 until (imgs?.length() ?: 0)).mapNotNull { imgs?.optJSONObject(it) }
+            .filter { it.optString("url").startsWith("http") }
+            .minByOrNull { it.optInt("width", 9999).let { w -> if (w <= 0) 9999 else w } }?.optString("url")
+        if (url == null) { runCatching { pfpFile().delete() }; pfp = null; changed(); return }
+        runCatching {
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.connectTimeout = 10000; c.readTimeout = 15000
+            val bytes = c.inputStream.use { it.readBytes() }
+            if (bytes.size in 1..(4 shl 20)) {
+                val tmp = java.io.File(app.filesDir, "pfp.tmp")
+                tmp.writeBytes(bytes)
+                tmp.renameTo(pfpFile())
+                pixelPfp()?.let { pfp = it }
+            }
+        }
+        changed()
+    }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
     private fun b64(b: ByteArray) = android.util.Base64.encodeToString(b, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
@@ -102,7 +165,7 @@ object Web {
             "redirect_uri" to REDIRECT, "client_id" to clientId(), "code_verifier" to verifier))
         if (v == null) { status = "sign-in failed (check the Client ID and that $REDIRECT is in your Spotify app)"; return }
         store(v)
-        get("/me")?.let { prefs.edit().putString("name", it.optString("display_name", it.optString("id"))).putString("uid", it.optString("id")).apply() }
+        loadProfile()
         status = ""
     }
 
@@ -348,13 +411,14 @@ object Web {
 
     private val playlistAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    /** Is the song in this playlist? null while loading / unknown. Re-read every 2 minutes, so
-     *  songs added or removed on another device show the right button here too. */
+    /** Is the song in this playlist? null while loading / unknown. Re-read every 10 minutes (like
+     *  the heart), so songs added or removed on another device show the right button here too.
+     *  (It was every 2 minutes: a long playlist is 10 requests each time, all day long.) */
     fun inPlaylist(context: String, uri: String): Boolean? {
         if (!context.startsWith("spotify:playlist:")) return null
         val now = System.currentTimeMillis()
         val set = playlistCache[context]
-        if (set == null || now - (playlistAt[context] ?: 0) > 120_000) {
+        if (set == null || now - (playlistAt[context] ?: 0) > 600_000) {
             if (set == null) playlistCache[context] = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
             playlistAt[context] = now
             thread {

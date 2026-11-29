@@ -118,6 +118,13 @@ Each friend needs:
 - Tray mode, global media keys and launch on startup.
 
 
+## Phone preview (after v0.15.2)
+
+- **Phone's player:** heart and + / - (or shuffle and repeat) now really show on the lock screen, Now Bar and notification when the player is opened up; the small player keeps previous / play / next. All its pixel buttons are the same size now.
+- **Big widget** (*SpoX big player*): cover, song, heart, previous / play / next and + / -. It hides itself while nothing plays (Settings → *Big widget* to keep it there). Home screen, or the lock screen with Samsung's Good Lock → LockStar.
+- **Settings tab = your Spotify picture**, like the menu button on the PC.
+- Liking a song in the app, the notification or the widget shows in all three at once. Fewer Spotify requests (the heart was still asked every 30 s inside the app; the + / - check re-read the playlist every 2 minutes).
+
 ## New in v0.15 (Windows + Android)
 
 - **Taskbar player extras:** a song-progress line under the text (or volume, or nothing: *Line under the song*), the time (1:23 / 3:45) while you hover the song, and **live lyrics** as the second line (*Second line → live lyrics*).

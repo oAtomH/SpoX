@@ -120,6 +120,7 @@ class EngineService : Service() {
         engine.now.listeners -= changed
         engine.stateListeners -= ended
         release()
+        io.github.oatomh.spox.PlayerWidget.hideBig(this)
         super.onDestroy()
     }
 

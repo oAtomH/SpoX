@@ -66,6 +66,7 @@ class MainActivity : Activity() {
                 "Lock screen art" to when (SpoxNotification.lockArt(this)) { "cover" -> "cover"; "pixel" -> "pixel cover"; else -> "framed pixel cover" },
                 "Live lyrics on the phone's player" to if (SpoxNotification.lockLyrics(this)) "on (line under the title)" else "off",
                 "Mini player: heart and + / -" to if (prefs.getBoolean("mini_extras", false)) "on" else "off",
+                "Big widget" to if (prefs.getBoolean("widget_always", false)) "always there" else "only while music plays",
                 "App icon follows colour pack" to if (AppIcon.follows(this)) "on (switches while paused)" else "off",
                 "Keep screen on" to when (prefs.getString("keep_on", "off")) { "player" -> "while playing"; "always" -> "while SpoX is open"; else -> "off" },
                 "Visualizer" to if (prefs.getString("vis_style", "mirror") == "mirror") "mirror" else "bars",
@@ -175,6 +176,10 @@ class MainActivity : Activity() {
                 }
                 "Pause when headphones disconnect" -> prefs.edit().putBoolean("pause_noisy", !prefs.getBoolean("pause_noisy", true)).apply()
                 "Carry on after calls" -> prefs.edit().putBoolean("resume_after_call", !prefs.getBoolean("resume_after_call", true)).apply()
+                "Big widget" -> {
+                    prefs.edit().putBoolean("widget_always", !prefs.getBoolean("widget_always", false)).apply()
+                    PlayerWidget.redrawBig(this)
+                }
                 "Mini player: heart and + / -" -> prefs.edit().putBoolean("mini_extras", !prefs.getBoolean("mini_extras", false)).apply()
                 "App icon follows colour pack" -> {
                     val on = !AppIcon.follows(this)
