@@ -329,9 +329,10 @@ impl Api {
     }
 
     fn send(&self, method: &str, path: &str, body: Option<Value>) -> Result<(), String> {
-        for _ in 0..2 {
-            if cool_until(path) - now_ms() > 60_000 {
-                return Err("Spotify asked SpoX to wait".into());
+        for attempt in 0..3 {
+            let left = cool_until(path) - now_ms();
+            if left > 60_000 {
+                return Err(format!("Spotify's limit, try again in {}", wait_words(left / 1000)));
             }
             wait_cool(path, 30);
             let tok = self.token()?;
@@ -343,7 +344,18 @@ impl Api {
             match r {
                 Ok(_) => return Ok(()),
                 Err(ureq::Error::Status(429, r)) => limited(r, path),
-                Err(ureq::Error::Status(code, _)) => return Err(format!("http {}", code)),
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    // the access token ran out early: get a new one and try once more
+                    self.cfg.lock().unwrap().token_expires = 0;
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    // keep Spotify's own words for the log (e.g. "Insufficient client scope")
+                    let msg = r.into_string().ok().and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(|m| m.to_string()));
+                    return Err(match msg {
+                        Some(m) if !m.is_empty() => format!("http {} {}", code, m),
+                        _ => format!("http {}", code),
+                    });
+                }
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -428,6 +440,9 @@ impl Api {
 
     fn playlists(&self) -> Result<Vec<Playlist>, String> {
         let uid = self.user_id();
+        if uid.is_empty() {
+            web_log("your Spotify id is unknown (/me refused): every playlist counts as yours");
+        }
         let mut out = vec![Playlist { uri: liked_uri(&uid), id: "liked".into(), name: "Liked Songs".into(), total: 0, owned: true }];
         let mut next = Some(format!("{}/me/playlists?limit=50", API));
         while let Some(url) = next.take() {
@@ -448,7 +463,10 @@ impl Api {
                     id: p.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     name: p.get("name").and_then(|x| x.as_str()).unwrap_or("?").to_string(),
                     total,
-                    owned: owner == uid || collab,
+                    // your Spotify id unknown (Spotify refused /me since signing in): treat every
+                    // playlist as yours rather than none, so + and "Add to playlist" still work
+                    // (Spotify itself refuses ones you can't change)
+                    owned: uid.is_empty() || owner == uid || collab,
                 });
             }
             next = v.get("next").and_then(|x| x.as_str()).map(|s| s.to_string());
@@ -588,7 +606,31 @@ fn run(cfg: Shared, ev: Sender<Ev>, ctx: egui::Context, rx: Receiver<Req>) {
         let _ = ev.send(Ev::Playlists(cached));
         ctx.request_repaint();
     }
+    // Button presses (like, + / -, switching device) get their own lane: they must never wait
+    // behind a long playlist load or Spotify's "slow down" pauses on another kind of request.
+    let (qtx, qrx) = std::sync::mpsc::channel::<Req>();
+    {
+        let (api, cfg, ev, ctx) = (api.clone(), cfg.clone(), ev.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("webapi-buttons".into())
+            .spawn(move || {
+                while let Ok(req) = qrx.recv() {
+                    handle(&api, &cfg, &ev, &ctx, req);
+                }
+            })
+            .ok();
+    }
     while let Ok(req) = rx.recv() {
+        if matches!(req, Req::SetLiked(..) | Req::AddTo { .. } | Req::RemoveFrom { .. } | Req::Transfer(_) | Req::CheckLiked(_)) {
+            let _ = qtx.send(req);
+            continue;
+        }
+        handle(&api, &cfg, &ev, &ctx, req);
+    }
+}
+
+fn handle(api: &Api, cfg: &Shared, ev: &Sender<Ev>, ctx: &egui::Context, req: Req) {
+    {
         match req {
             Req::SignIn => {
                 // Runs on its own thread so a stuck/abandoned attempt never blocks a new one.
@@ -611,7 +653,7 @@ fn run(cfg: Shared, ev: Sender<Ev>, ctx: egui::Context, rx: Receiver<Req>) {
             }
             Req::LoadPlaylists => {
                 if cfg.lock().unwrap().refresh_token.is_empty() {
-                    continue;
+                    return;
                 }
                 match api.playlists() {
                     Ok(p) => {
@@ -657,6 +699,7 @@ fn run(cfg: Shared, ev: Sender<Ev>, ctx: egui::Context, rx: Receiver<Req>) {
             }
             Req::SetLiked(uri, on) => {
                 let r = api.send(if on { "PUT" } else { "DELETE" }, &format!("/me/library?uris={}", enc(&uri)), None);
+                web_log(&format!("like {} {}: {}", if on { "on" } else { "off" }, uri, r.as_ref().err().map(|e| e.as_str()).unwrap_or("ok")));
                 match r {
                     Ok(()) => {
                         let _ = ev.send(Ev::Liked { uri, liked: on });
@@ -674,12 +717,18 @@ fn run(cfg: Shared, ev: Sender<Ev>, ctx: egui::Context, rx: Receiver<Req>) {
                 let body = json!({"uris": [uri.clone()]});
                 // new endpoint first, then the older one if this account still uses it
                 let mut r = api.send("POST", &format!("/playlists/{}/items", playlist.id), Some(body.clone()));
+                let first = r.clone();
                 if matches!(&r, Err(e) if e.contains("404") || e.contains("405") || e.contains("400")) {
                     r = api.send("POST", &format!("/playlists/{}/tracks", playlist.id), Some(body));
+                    // the old address is gone for most accounts: report the real answer, not its 403
+                    if r.is_err() {
+                        r = first.clone();
+                    }
                 }
+                web_log(&format!("add {} to {} ({}): {}", uri, playlist.name, playlist.id, r.as_ref().err().map(|e| e.as_str()).unwrap_or("ok")));
                 let _ = ev.send(Ev::Osd(match &r {
                     Ok(()) => format!("ADDED TO {}", playlist.name.to_uppercase()),
-                    Err(e) if e.contains("403") => "SPOTIFY SAID NO (403): SIGN IN AGAIN OR NOT YOUR PLAYLIST".into(),
+                    Err(e) if e.contains("403") => format!("{} WON'T TAKE SONGS (NOT YOURS?)", playlist.name.to_uppercase()),
                     Err(e) if e.contains("401") => "SIGN IN AGAIN (MENU)".into(),
                     Err(e) => format!("ADD FAILED: {}", e.to_uppercase()),
                 }));
@@ -696,6 +745,7 @@ fn run(cfg: Shared, ev: Sender<Ev>, ctx: egui::Context, rx: Receiver<Req>) {
                 if matches!(&r, Err(e) if e.contains("404") || e.contains("405") || e.contains("400")) {
                     r = api.send("DELETE", &format!("/playlists/{}/tracks", playlist.id), Some(json!({"tracks": [{"uri": uri.clone()}]})));
                 }
+                web_log(&format!("remove {} from {} ({}): {}", uri, playlist.name, playlist.id, r.as_ref().err().map(|e| e.as_str()).unwrap_or("ok")));
                 let _ = ev.send(Ev::Osd(match &r {
                     Ok(()) => format!("REMOVED FROM {}", playlist.name.to_uppercase()),
                     Err(e) if e.contains("403") => "SPOTIFY SAID NO (403): SIGN IN AGAIN".into(),
@@ -852,6 +902,17 @@ fn bucket(path: &str) -> String {
         p.split(['/', '?']).take(2).collect::<Vec<_>>().join("/")
     } else {
         first.to_string()
+    }
+}
+
+/// 51770 s -> "14h 23m"
+fn wait_words(s: i64) -> String {
+    if s < 120 {
+        format!("{}s", s.max(1))
+    } else if s < 7200 {
+        format!("{}m", s / 60)
+    } else {
+        format!("{}h {}m", s / 3600, s % 3600 / 60)
     }
 }
 

@@ -746,6 +746,12 @@ mod win {
         }
     }
 
+    /// This window fills the whole monitor.
+    fn covers(h: HWND, mon: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> bool {
+        let (Some(r), Some(m)) = (rect(h), monitor_rect(mon)) else { return false };
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+
     /// Start menu, search, Alt-Tab, tray overflow... only when one actually covers the player.
     fn shell_popup_over(r: [i32; 4]) -> bool {
         unsafe {
@@ -995,6 +1001,16 @@ mod win {
         let mut applied: Option<(bool, bool, usize)> = None;
         let mut cand: Option<(bool, bool, usize)> = None;
         let mut cand_n = 0u32;
+        // the fullscreen window that sent the player to another monitor: it comes back when that
+        // window closes / leaves fullscreen, not whenever you click something on another monitor
+        let mut fs_win: HWND = std::ptr::null_mut();
+        let mut fs_mon: windows_sys::Win32::Graphics::Gdi::HMONITOR = std::ptr::null_mut();
+        // since when the chosen monitor's taskbar has been missing (Explorer rebuilds the other
+        // monitors' taskbars when a game changes the screen mode): wait for it, don't jump to main
+        let mut missing_since: Option<Instant> = None;
+        // since when we've been waiting for a taskbar to be back on screen
+        let mut wait_since: Option<Instant> = None;
+        let mut last_why = String::new();
         loop {
             pump(250);
             let cfg = sh.cfg.lock().unwrap().clone();
@@ -1034,13 +1050,42 @@ mod win {
                         }
                         follow_bar.min(bars.len() - 1)
                     }
-                    n => n.parse::<usize>().ok().map(|n| n.saturating_sub(1)).filter(|i| *i < bars.len()).unwrap_or(0),
+                    n => {
+                        let want = n.parse::<usize>().ok().map(|n| n.saturating_sub(1)).unwrap_or(0);
+                        if want < bars.len() {
+                            missing_since = None;
+                            want
+                        } else {
+                            // that monitor's taskbar isn't there right now: give it 10 s to come back
+                            // (stay put meanwhile), only then use the main one
+                            let since = *missing_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() < Duration::from_secs(10) && last.is_some() {
+                                continue;
+                            }
+                            0
+                        }
+                    }
                 };
                 // a fullscreen app on that monitor: hop over to another monitor's taskbar
                 let mut mode = cfg.tb_fullscreen.clone();
                 if mode == "other" {
                     let mon0 = MonitorFromWindow(bars[idx], MONITOR_DEFAULTTONEAREST);
-                    if fullscreen_on(mon0, me) {
+                    // still away because of a fullscreen window? keep away while it's there and still
+                    // fills that monitor, even if you're clicking around on another monitor
+                    let still = !fs_win.is_null()
+                        && fs_mon == mon0
+                        && IsWindow(fs_win) != 0
+                        && IsWindowVisible(fs_win) != 0
+                        && IsIconic(fs_win) == 0
+                        && covers(fs_win, mon0);
+                    if !still {
+                        fs_win = std::ptr::null_mut();
+                    }
+                    if still || fullscreen_on(mon0, me) {
+                        if fs_win.is_null() {
+                            fs_win = GetForegroundWindow();
+                            fs_mon = mon0;
+                        }
                         match (0..bars.len()).find(|j| *j != idx && !fullscreen_on(MonitorFromWindow(bars[*j], MONITOR_DEFAULTTONEAREST), me)) {
                             Some(j) => idx = j,
                             None => mode = "info".into(), // one monitor: info only on top of the app
@@ -1080,8 +1125,12 @@ mod win {
                 // coming back to a taskbar after a fullscreen app (or from hidden): wait until that
                 // taskbar is actually back on screen, so the player arrives together with it
                 if !docked && !hide && !info && applied.map(|a| a.0 || a.1 || a.2 != idx).unwrap_or(false) && !bar_shown(bar, me, &br) {
-                    continue;
+                    let since = *wait_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_secs(3) {
+                        continue;
+                    }
                 }
+                wait_since = None;
                 if last.is_some() && applied.is_some() && applied != Some(want) {
                     if cand == Some(want) { cand_n += 1 } else { cand = Some(want); cand_n = 1 }
                     // switching off the player in Settings is immediate; everything else waits ~0.75 s
@@ -1092,6 +1141,24 @@ mod win {
                 applied = Some(want);
                 cand = None;
                 cand_n = 0;
+                let why = format!(
+                    "{} on taskbar {} of {} (set: {}){}{}{}",
+                    if hide { "hidden" } else if info { "info only" } else { "shown" },
+                    idx + 1,
+                    bars.len(),
+                    cfg.tb_monitor,
+                    if fs { ", fullscreen app there" } else { "" },
+                    if !fs_win.is_null() { ", away from a fullscreen app" } else { "" },
+                    if hide {
+                        if !cfg.tb_on { ", switched off" } else if idle && cfg.tb_idle == "hide" { ", nothing playing" } else if cfg.tb_show_when == "hidden" && !crate::desktop::HIDDEN.load(Ordering::SeqCst) { ", SpoX is open" } else if slid_away { ", taskbar slid away" } else if !wide || scale < 1 { ", taskbar too small / upright" } else { ", Start / search open over it" }
+                    } else {
+                        ""
+                    }
+                );
+                if why != last_why {
+                    log(&why);
+                    last_why = why;
+                }
                 if sh.fs_info.swap(info, Ordering::SeqCst) != info {
                     ctx.request_repaint_of(super::id());
                 }

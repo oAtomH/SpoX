@@ -600,6 +600,10 @@ impl App {
                     set.remove(&uri);
                     set.remove(&key);
                 }
+                if self.tracks_for == playlist {
+                    self.tracks_all.retain(|t| t.uri != uri && crate::smart::key(&t.name, &t.artists) != key);
+                    self.apply_view();
+                }
                 // keep the cached list in step, so the button stays right after a restart
                 if let Some(mut ts) = load_tracks_cache(&playlist) {
                     ts.retain(|t| t.uri != uri && crate::smart::key(&t.name, &t.artists) != key);
@@ -607,9 +611,21 @@ impl App {
                 }
             }
             Ev::Added { playlist, uri } => {
-                if let (Some(t), Some(mut ts)) = (self.play.track.clone().filter(|t| t.uri == uri), load_tracks_cache(&playlist)) {
-                    ts.push(t);
-                    save_tracks_cache(&playlist, &ts);
+                // any song we know (playing, in a list, up next, played before), not just the playing one
+                if let Some(mut t) = self.track_of(&uri) {
+                    t.added = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                    if let Some(mut ts) = load_tracks_cache(&playlist) {
+                        if !ts.iter().any(|x| x.uri == uri) {
+                            ts.push(t.clone());
+                            save_tracks_cache(&playlist, &ts);
+                        }
+                    }
+                    if self.tracks_for == playlist && !self.tracks_all.iter().any(|x| x.uri == uri) {
+                        // newest at the end, like Spotify ("Recently added" sorts it to the top)
+                        t.order = self.tracks_all.len() as u32;
+                        self.tracks_all.push(t);
+                        self.apply_view();
+                    }
                 }
                 let k = self.track_key_of(&uri);
                 let set = self.contents.entry(playlist).or_default();
@@ -652,7 +668,14 @@ impl App {
                     self.art_tex = Some(self.ctx.load_texture("art", img, egui::TextureOptions::NEAREST));
                 }
             }
-            Ev::Osd(m) => self.osd(m),
+            Ev::Osd(m) => {
+                // the answer to something pressed: on the taskbar player too (SpoX may be hidden)
+                if let Some(t) = &self.tb {
+                    crate::tb::osd(t, &m.to_lowercase());
+                    self.ctx.request_repaint_of(crate::tb::id());
+                }
+                self.osd(m)
+            }
             Ev::Smart {
                 on,
                 shuffled,
@@ -1443,15 +1466,33 @@ impl App {
     }
 
     /// + / -: add the playing song to the playlist you're playing, or take it out again.
+    /// Not playing one of your playlists (Spotify's autoplay, an album, Liked Songs...): the main
+    /// window opens "Add to playlist", the taskbar player adds to the playlist you used last.
     /// Returns a message to show when it can't.
-    fn add_remove_current(&mut self) -> Option<&'static str> {
+    fn add_remove_current(&mut self, from_taskbar: bool) -> Option<String> {
         let in_it = self.in_playing_playlist();
         match (&self.play.track, in_it) {
-            (None, _) => return Some("NOTHING PLAYING"),
-            _ if !self.signed_in => return Some("SIGN IN FIRST (MENU)"),
-            (_, None) => return Some("PLAY ONE OF YOUR PLAYLISTS"),
+            (None, _) => return Some("NOTHING PLAYING".into()),
+            _ if !self.signed_in => return Some("SIGN IN FIRST (MENU)".into()),
+            (Some(t), None) => {
+                let uri = t.uri.clone();
+                if !from_taskbar {
+                    self.add_target = Some(uri);
+                    self.add_menu = true;
+                    self.add_scroll = 0;
+                    return None;
+                }
+                let last = self.cfg.lock().unwrap().last_add_playlist.clone();
+                let Some(pl) = self.playlists.iter().find(|p| p.owned && p.id != "liked" && p.id == last).cloned() else {
+                    return Some("PICK A PLAYLIST ONCE: + IN SPOX".into());
+                };
+                let name = pl.name.to_uppercase();
+                let _ = self.web.send(Req::AddTo { playlist: pl, uri });
+                return Some(format!("ADDING TO {}", name));
+            }
             (Some(t), Some((pl, inside))) => {
                 let uri = t.uri.clone();
+                let name = pl.name.to_uppercase();
                 if inside {
                     // the copy in the playlist may be another version of the same song
                     let key = crate::smart::key(&t.name, &t.artists);
@@ -1469,12 +1510,13 @@ impl App {
                         uri: real,
                         key,
                     });
+                    return Some(format!("REMOVING FROM {}", name));
                 } else {
                     let _ = self.web.send(Req::AddTo { playlist: pl, uri });
+                    return Some(format!("ADDING TO {}", name));
                 }
             }
         }
-        None
     }
 
     fn in_playing_playlist_peek(&self) -> Option<(String, bool)> {
@@ -1507,6 +1549,19 @@ impl App {
         let set = self.contents.get(&pl.uri)?;
         let inside = set.contains(&t.uri) || set.contains(&crate::smart::key(&t.name, &t.artists));
         Some((pl, inside))
+    }
+
+    /// A song we know about by its uri (current song, open list, queue, history).
+    fn track_of(&self, uri: &str) -> Option<Track> {
+        self.play
+            .track
+            .iter()
+            .chain(self.tracks_all.iter())
+            .chain(self.tracks.iter())
+            .chain(self.play.upcoming.iter())
+            .chain(self.history.iter().map(|h| &h.0))
+            .find(|t| t.uri == uri)
+            .cloned()
     }
 
     /// "song|artist" key for a uri we know about (current song, lists, queue, history).
@@ -1593,6 +1648,7 @@ impl App {
         if let Some(pl) = chosen {
             let target = self.add_target.take().or_else(|| self.play.track.as_ref().map(|t| t.uri.clone()));
             if let Some(u) = target {
+                self.osd(format!("ADDING TO {}", pl.name.to_uppercase()));
                 let _ = self.web.send(Req::AddTo { playlist: pl.clone(), uri: u });
                 self.cfg.lock().unwrap().last_add_playlist = pl.id.clone();
             }
@@ -2061,7 +2117,7 @@ impl App {
         let tr = self.skin.rect("title");
         let ir = self.skin.rect("info");
         let up = self.skin.flag("uppercase_display", false) || self.cfg.lock().unwrap().uppercase;
-        let osd = self.osd.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_millis(1500)).map(|(m, _)| m.clone());
+        let osd = self.osd.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_millis(3500)).map(|(m, _)| m.clone());
         let pair_msg = format!("OPEN SPOTIFY > DEVICES > {}", self.device_name().to_uppercase());
         let (title, info) = if let Some(m) = osd {
             (m, String::new())
@@ -2115,7 +2171,7 @@ impl App {
         animating |= self.marquee(p, o, s, tr, &title, self.skin.color("title"));
         // three-line layout (title / artist / album) when the skin defines "artist" and "album"
         let three = self.skin.json["rect"]["artist"].is_array() && self.skin.json["rect"]["album"].is_array();
-        let normal_track = self.osd.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(1500)).unwrap_or(true)
+        let normal_track = self.osd.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(3500)).unwrap_or(true)
             && self.status.is_empty()
             && self.play.logged_in;
         if three && normal_track && self.play.track.is_some() {
@@ -2298,7 +2354,7 @@ impl App {
                     .then_some("btn_remove"),
             )
         {
-            if let Some(m) = self.add_remove_current() {
+            if let Some(m) = self.add_remove_current(false) {
                 self.osd(m);
             }
         }
@@ -4431,7 +4487,7 @@ impl eframe::App for App {
                     self.ctx.request_repaint_of(crate::tb::id());
                 }
                 "addremove" => {
-                    let m = self.add_remove_current();
+                    let m = self.add_remove_current(true);
                     if let (Some(t), Some(m)) = (&self.tb, m) {
                         crate::tb::osd(t, &m.to_lowercase());
                         self.ctx.request_repaint_of(crate::tb::id());
@@ -4482,12 +4538,18 @@ impl eframe::App for App {
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
             self.win_pos = Some([r.min.x, r.min.y]);
         }
-        if self.hide_on_start {
+        // start in the tray: only once the window has really been shown. Hiding it before that
+        // let the window library undo the hiding when it showed the window (a "ghost" SpoX: its
+        // taskbar button there, the window nowhere)
+        if self.hide_on_start && crate::desktop::shown() {
             self.hide_on_start = false;
             if self._tray.is_some() {
                 crate::desktop::hide_window();
             }
+        } else if self.hide_on_start {
+            ctx.request_repaint();
         }
+        crate::desktop::keep_hidden();
         // taskbar mini-player (its own small window, drawn from the live state)
         if let Some(sh) = self.tb.clone() {
             if self.cfg.lock().unwrap().tb_on {

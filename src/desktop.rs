@@ -56,21 +56,63 @@ pub fn hide_window() {
         }
         let h = h as windows_sys::Win32::Foundation::HWND;
         let mut r: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
-        if GetWindowRect(h, &mut r) != 0 && IsIconic(h) == 0 {
+        // (never remember the off-screen parking spot as "where it was")
+        if GetWindowRect(h, &mut r) != 0 && IsIconic(h) == 0 && r.left > -10000 {
             *SAVED_POS.lock().unwrap() = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         SAVED_EX.store(ex, Ordering::SeqCst);
         SAVED_TOP.store(ex & WS_EX_TOPMOST as isize != 0, Ordering::SeqCst);
-        ShowWindow(h, SW_HIDE);
-        let soft = (ex | (WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize) & !(WS_EX_APPWINDOW as isize);
-        SetWindowLongPtrW(h, GWL_EXSTYLE, soft);
-        SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
-        SetWindowPos(h, HWND_NOTOPMOST, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        ShowWindow(h, SW_SHOWNOACTIVATE);
+        park(h);
     }
     #[cfg(not(windows))]
     HIDDEN.store(true, Ordering::SeqCst);
+}
+
+/// "Hidden" = still shown (so SpoX keeps running and drawing the taskbar player), but see-through,
+/// click-through, off-screen and with no taskbar button.
+#[cfg(windows)]
+unsafe fn park(h: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    ShowWindow(h, SW_HIDE);
+    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    let soft = (ex | (WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize) & !(WS_EX_APPWINDOW as isize);
+    SetWindowLongPtrW(h, GWL_EXSTYLE, soft);
+    SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+    SetWindowPos(h, HWND_NOTOPMOST, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+}
+
+/// While hidden: if something put the window's taskbar button back (the window library re-applies
+/// its own styles when it shows the window, e.g. right after starting in the tray: that was the
+/// "ghost" SpoX in the taskbar), hide it properly again. Cheap; called every frame.
+pub fn keep_hidden() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let h = hwnd();
+        if h == 0 || !HIDDEN.load(Ordering::SeqCst) {
+            return;
+        }
+        let h = h as windows_sys::Win32::Foundation::HWND;
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let mut r: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+        let off = GetWindowRect(h, &mut r) != 0 && r.left <= -10000;
+        if ex & WS_EX_TOOLWINDOW as isize == 0 || ex & WS_EX_LAYERED as isize == 0 || !off {
+            park(h);
+        }
+    }
+}
+
+/// The window is on screen (after the window library has shown it the first time).
+pub fn shown() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let h = hwnd();
+        return h != 0 && windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h as _) != 0;
+    }
+    #[cfg(not(windows))]
+    true
 }
 
 /// Undo [hide_window] (no-op if it isn't hidden).
