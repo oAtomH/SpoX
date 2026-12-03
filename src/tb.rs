@@ -602,7 +602,6 @@ mod win {
     use super::*;
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     fn w(s: &str) -> Vec<u16> {
@@ -735,14 +734,20 @@ mod win {
             ) {
                 return false;
             }
-            let mut state = 0;
-            if SHQueryUserNotificationState(&mut state) == 0 && (state == 3 || state == 4) {
-                // QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
-                return true;
-            }
-            let Some(r) = rect(fg) else { return false };
-            let Some(m) = monitor_rect(mon) else { return false };
-            r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+            // the window itself must fill the monitor. (Windows' own "a fullscreen game /
+            // presentation is running" flag is for the whole PC and some apps leave it on: with it,
+            // anything you clicked on that monitor counted as fullscreen and the player ran away
+            // to the other monitor.)
+            covers(fg, mon) && !ordinary_maximized(fg)
+        }
+    }
+
+    /// A normal window that's just maximized (with an auto-hiding taskbar it fills the monitor
+    /// too), not a fullscreen game or video.
+    fn ordinary_maximized(h: HWND) -> bool {
+        unsafe {
+            let st = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            IsZoomed(h) != 0 && st & (WS_CAPTION | WS_THICKFRAME) != 0
         }
     }
 
@@ -1077,7 +1082,8 @@ mod win {
                         && IsWindow(fs_win) != 0
                         && IsWindowVisible(fs_win) != 0
                         && IsIconic(fs_win) == 0
-                        && covers(fs_win, mon0);
+                        && covers(fs_win, mon0)
+                        && !ordinary_maximized(fs_win);
                     if !still {
                         fs_win = std::ptr::null_mut();
                     }
@@ -1147,7 +1153,7 @@ mod win {
                     idx + 1,
                     bars.len(),
                     cfg.tb_monitor,
-                    if fs { ", fullscreen app there" } else { "" },
+                    &if fs { format!(", fullscreen app there ({})", class_of(GetForegroundWindow())) } else { String::new() },
                     if !fs_win.is_null() { ", away from a fullscreen app" } else { "" },
                     if hide {
                         if !cfg.tb_on { ", switched off" } else if idle && cfg.tb_idle == "hide" { ", nothing playing" } else if cfg.tb_show_when == "hidden" && !crate::desktop::HIDDEN.load(Ordering::SeqCst) { ", SpoX is open" } else if slid_away { ", taskbar slid away" } else if !wide || scale < 1 { ", taskbar too small / upright" } else { ", Start / search open over it" }

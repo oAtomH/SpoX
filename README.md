@@ -118,6 +118,10 @@ Each friend needs:
 - Tray mode, global media keys and launch on startup.
 
 
+## New in v0.15.4 (Windows)
+
+- **Taskbar player:** no longer runs to the other monitor whenever you click on the one it's set to. Only a window that really fills that monitor (a game, a fullscreen video) sends it away; a maximized app doesn't.
+
 ## New in v0.15.3 (Windows + Android)
 
 - **+ button (PC):** never a dead end. Not playing one of your playlists (Spotify's autoplay, an album...)? It opens *Add to playlist*; on the taskbar player it adds to the playlist you used last. The open playlist shows added / removed songs straight away (also ones added from Liked Songs), likes and + / - never wait behind playlist loads, and the result shows long enough to read, on the taskbar player too.
