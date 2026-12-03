@@ -118,12 +118,15 @@ Each friend needs:
 - Tray mode, global media keys and launch on startup.
 
 
-## Phone preview (after v0.15.2)
+## New in v0.15.3 (Windows + Android)
 
-- **Phone's player:** heart and + / - (or shuffle and repeat) now really show on the lock screen, Now Bar and notification when the player is opened up; the small player keeps previous / play / next. All its pixel buttons are the same size now.
-- **Big widget** (*SpoX big player*): cover, song, heart, previous / play / next and + / -. It hides itself while nothing plays (Settings → *Big widget* to keep it there). Home screen, or the lock screen with Samsung's Good Lock → LockStar.
-- **Settings tab = your Spotify picture**, like the menu button on the PC.
-- Liking a song in the app, the notification or the widget shows in all three at once. Fewer Spotify requests (the heart was still asked every 30 s inside the app; the + / - check re-read the playlist every 2 minutes).
+- **+ button (PC):** never a dead end. Not playing one of your playlists (Spotify's autoplay, an album...)? It opens *Add to playlist*; on the taskbar player it adds to the playlist you used last. The open playlist shows added / removed songs straight away (also ones added from Liked Songs), likes and + / - never wait behind playlist loads, and the result shows long enough to read, on the taskbar player too.
+- **Taskbar player (PC):** stays on the monitor you chose (it used to jump to the main one when a game left fullscreen), comes back when the fullscreen app is really gone, and `taskbar.log` says why it hid or moved.
+- **Start in tray (PC):** no more "ghost" SpoX in the taskbar.
+- **Phone's player:** heart and + / - (or shuffle and repeat) show on the lock screen, Now Bar and notification when the player is opened up; the small player keeps previous / play / next. All its pixel buttons are the same size now.
+- **Big widget** (*SpoX big player*, phone): cover, song, heart, previous / play / next and + / -. It hides itself while nothing plays (Settings → *Big widget* to keep it there).
+- **Settings tab = your Spotify picture** on the phone, like the menu button on the PC.
+- Liking a song in the app, the notification or the widget shows in all three at once. Fewer Spotify requests.
 
 ## New in v0.15 (Windows + Android)
 
