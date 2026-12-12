@@ -118,6 +118,14 @@ Each friend needs:
 - Tray mode, global media keys and launch on startup.
 
 
+## New in v0.15.5 (Windows + Android)
+
+- **Likes on the phone:** the heart and + / - work again. One "slow down" from Spotify used to make SpoX refuse every like by itself and say "sign in again". Now a like that Spotify can't take yet is kept on the phone and sent by itself later (*Settings → Spotify requests* shows "1 like waiting · 16m"; tap it to copy a report).
+- **Far fewer Spotify requests:** the PC no longer re-reads all your Liked Songs at every song start, and the phone asks about likes, playlists and other devices much less often. Spotify counts one allowance for everything that uses your Client ID, so this is what keeps likes from waiting.
+- **Library (phone and PC):** when Spotify doesn't answer, the list from last time stays instead of an empty or "unlistable" one, and SpoX says why.
+- **Phone:** long messages wrap onto two lines instead of ending in "...", shuffle no longer stops after a list started on the song already playing, and your picture on the Settings tab comes back by itself after signing in during Spotify's limit.
+- **PC:** a like that Spotify refuses no longer leaves the heart lit.
+
 ## New in v0.15.4 (Windows)
 
 - **Taskbar player:** no longer runs to the other monitor whenever you click on the one it's set to. Only a window that really fills that monitor (a game, a fullscreen video) sends it away; a maximized app doesn't.
