@@ -53,8 +53,7 @@ class MainActivity : Activity() {
                 "#Spotify account (library, search, likes)" to "",
                 "Account" to if (Web.signedIn) Web.userName().ifEmpty { "signed in" } else Web.status.ifEmpty { "sign in..." },
                 "Client ID" to if (Web.clientId().isEmpty()) "add..." else "set (change...)",
-                "Spotify requests" to Web.limitLeft().let { (l, what) -> if (l == 0L) "ok" else "$what waits ${Web.waitWords(l)}" } +
-                    Quick.waiting(this).let { n -> if (n == 0) "" else if (n == 1) " · 1 like waiting" else " · $n likes waiting" },
+                "Spotify requests" to spotifyRow(),
                 "Last.fm scrobbling" to if (Stats.lastfmOn()) Stats.lastfmUser() else "connect...",
                 "#Look" to "",
                 "Colour pack" to Skin.packName(this),
@@ -252,6 +251,18 @@ class MainActivity : Activity() {
 
     private var cacheTxt = ""
     private var cacheAt = 0L
+    /** Short enough to fit beside the row's name (a long one pushed the name off the screen):
+     *  "1 like waiting · 16m", or the longest wait Spotify asked for, in everyday words. */
+    private fun spotifyRow(): String {
+        val n = Quick.waiting(this)
+        if (n > 0) {
+            val w = Web.holdSeconds("/me/library", "PUT")
+            return (if (n == 1) "1 like waiting" else "$n likes waiting") + if (w > 0) " · ${Web.waitWords(w)}" else ""
+        }
+        val (l, what) = Web.limitLeft()
+        return if (l == 0L) "ok" else "${Web.plainKind(what)}: wait ${Web.waitWords(l)}"
+    }
+
     /** For a report you can copy and paste: the newest Spotify answers to likes and + / -, and its waits. */
     private fun spotifyReport(): String = "== Spotify requests (likes, + / -, waits), SpoX ${packageManager.getPackageInfo(packageName, 0).versionName} ==\n" +
         "signed in: ${Web.signedIn}, likes waiting: ${Quick.waiting(this)}, on hold: ${Web.limitLeft().let { (l, w) -> if (l == 0L) "nothing" else "$w for ${Web.waitWords(l)}" }}\n" +

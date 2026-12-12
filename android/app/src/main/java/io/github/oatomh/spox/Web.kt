@@ -57,6 +57,9 @@ object Web {
     private const val PFP = 14
     @Volatile private var pfp: android.graphics.Bitmap? = null
     @Volatile private var pfpTried = 0L
+    /** How long until the next try while the profile was never read since you signed in
+     *  (2 min, doubling to 30 min; back to 2 min once it worked). */
+    @Volatile private var pfpEvery = 2 * 60_000L
     private fun pfpFile() = java.io.File(app.filesDir, "pfp.img")
 
     /** Your Spotify picture as small pixel art, or null (none set, or not loaded yet). Shown from
@@ -64,11 +67,17 @@ object Web {
     fun profilePicture(): android.graphics.Bitmap? {
         if (!signedIn) return null
         val now = System.currentTimeMillis()
-        if (now - pfpTried > 30 * 60_000) {
+        // never read since you signed in (Spotify was on a limit just then): try again soon, not
+        // in half an hour. While Spotify's wait runs, a try sends nothing.
+        val never = prefs.getLong("pfp_at", 0) == 0L
+        if (now - pfpTried > (if (never) pfpEvery else 30 * 60_000L)) {
             pfpTried = now
             thread { runCatching {
                 if (pfp == null) { pfp = pixelPfp(); if (pfp != null) changed() }
-                if (now - prefs.getLong("pfp_at", 0) > 24 * 3600_000L) loadProfile()
+                if (now - prefs.getLong("pfp_at", 0) > 24 * 3600_000L) {
+                    loadProfile()
+                    pfpEvery = if (prefs.getLong("pfp_at", 0) == 0L) minOf(pfpEvery * 2, 30 * 60_000L) else 2 * 60_000L
+                }
             } }
         }
         return pfp
@@ -86,15 +95,26 @@ object Web {
 
     /** Name and picture from Spotify (one request; the picture itself comes from Spotify's image server). */
     private fun loadProfile() {
-        val me = get("/me") ?: return
-        prefs.edit().putString("name", me.optString("display_name", me.optString("id"))).putString("uid", me.optString("id"))
-            .putLong("pfp_at", System.currentTimeMillis()).apply()
+        val r = ask("GET", "/me", null)
+        if (!r.ok) {
+            // in the report, so "no picture" can be told from "Spotify's limit"
+            note("profile: ${r.code} ${r.error}".trim() + if (r.code == 429) " (wait ${waitWords(r.waitS)})" else "")
+            return
+        }
+        val me = parse(r.text)
+        // "read" is only written down once the picture is here too: a picture that didn't
+        // download used to stay away for a whole day
+        prefs.edit().putString("name", me.optString("display_name", me.optString("id"))).putString("uid", me.optString("id")).apply()
         // the smallest picture is plenty for 14 pixels
         val imgs = me.optJSONArray("images")
         val url = (0 until (imgs?.length() ?: 0)).mapNotNull { imgs?.optJSONObject(it) }
             .filter { it.optString("url").startsWith("http") }
             .minByOrNull { it.optInt("width", 9999).let { w -> if (w <= 0) 9999 else w } }?.optString("url")
-        if (url == null) { runCatching { pfpFile().delete() }; pfp = null; changed(); return }
+        if (url == null) {
+            runCatching { pfpFile().delete() }; pfp = null
+            prefs.edit().putLong("pfp_at", System.currentTimeMillis()).apply()
+            changed(); return
+        }
         runCatching {
             val c = URL(url).openConnection() as HttpURLConnection
             c.connectTimeout = 10000; c.readTimeout = 15000
@@ -103,9 +123,9 @@ object Web {
                 val tmp = java.io.File(app.filesDir, "pfp.tmp")
                 tmp.writeBytes(bytes)
                 tmp.renameTo(pfpFile())
-                pixelPfp()?.let { pfp = it }
+                pixelPfp()?.let { pfp = it; prefs.edit().putLong("pfp_at", System.currentTimeMillis()).apply() }
             }
-        }
+        }.onFailure { note("profile picture: ${it.javaClass.simpleName}") }
         changed()
     }
 
@@ -276,6 +296,20 @@ object Web {
     fun holdSeconds(path: String, method: String = "GET") = ((coolUntil(path, method) - System.currentTimeMillis() + 999) / 1000).coerceAtLeast(0)
     /** Searching is on hold. */
     fun searchOnHold() = cooling("/search")
+
+    /** A kind of request in everyday words, for Settings. */
+    fun plainKind(b: String) = when (b) {
+        "me/library changes" -> "likes"
+        "me/library" -> "like checks"
+        "me/tracks" -> "Liked Songs list"
+        "me/playlists" -> "your playlists"
+        "playlists" -> "playlists"
+        "playlists changes" -> "+ / -"
+        "me/player" -> "other devices"
+        "me/player changes" -> "play on a device"
+        "me" -> "your profile"
+        else -> b
+    }
 
     /** The longest wait still running, for Settings: (seconds, what). */
     fun limitLeft(): Pair<Long, String> {
