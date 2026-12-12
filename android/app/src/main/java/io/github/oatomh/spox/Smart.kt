@@ -123,10 +123,21 @@ object Smart {
     private val ticker = object : Runnable {
         override fun run() {
             if (on) {
-                runCatching { arm(); ended() }
+                runCatching { settle(); arm(); ended() }
                 if (++tick % 4 == 0) thread(name = "spox-shuffle-tick") { runCatching { work() } }
             }
             main.postDelayed(this, 1000)
+        }
+    }
+
+    /** Told to play the song that was already playing (a list started on the song you're on): no
+     *  "the song changed" ever arrives, so the move counted as still on its way for good. Then
+     *  nothing was put after the song, and the music stopped when it ended. */
+    private fun settle() {
+        synchronized(lock) {
+            if (target >= 0 && System.currentTimeMillis() - targetAt > 3000 && targetUri == lastTrack && engine.now.track?.uri == targetUri) {
+                index = target; target = -1; targetPos = 0
+            }
         }
     }
 
@@ -768,8 +779,13 @@ object Smart {
                 .put("ordered", JSONArray().apply { ordered.take(3000).forEach { put(it.uri) } })
                 .toString()
         }
+        // every few seconds while a list is on: only written when something changed (it was the
+        // whole order, up to 3000 songs, written to the phone's storage every 4 seconds)
+        if (snap == lastSaved) return
+        lastSaved = snap
         saver.execute { runCatching { val tmp = File(file.path + ".tmp"); tmp.writeText(snap); tmp.renameTo(file) } }
     }
+    @Volatile private var lastSaved = ""
 
     private fun restore() {
         val o = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return

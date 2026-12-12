@@ -1559,7 +1559,8 @@ class PlayerView(ctx: Context) : View(ctx) {
     private var osdText = ""
     private var osdUntil = 0L
 
-    fun say(t: String) { osdText = t; osdUntil = SystemClock.elapsedRealtime() + 2200; invalidate() }
+    /** A longer message stays a little longer (up to 4.9 s), so there's time to read it. */
+    fun say(t: String) { osdText = t; osdUntil = SystemClock.elapsedRealtime() + 2200 + (t.length - 30).coerceIn(0, 60) * 45L; invalidate() }
 
     // ---- volume: SpoX's own pixel volume, like a handheld player (not the phone's slider) ----
 
@@ -1570,13 +1571,27 @@ class PlayerView(ctx: Context) : View(ctx) {
 
     private fun drawVolumeOsd(cv: Canvas, now: Long) {
         if (now < osdUntil && osdText.isNotEmpty()) {
-            val t = fit(osdText, width - 4 * pad, u)
-            val w = tw(t, u) + 16 * u
-            val h = 20 * u
+            // a message too long for one line (Spotify's reason for a "no") goes on two lines;
+            // it was cut off with "..." right where the reason started
+            val room = width - 4 * pad
+            val lines = if (tw(osdText, u) <= room) listOf(osdText) else {
+                val words = osdText.split(' ')
+                var first = ""
+                var i = 0
+                while (i < words.size) {
+                    val more = if (first.isEmpty()) words[i] else first + " " + words[i]
+                    if (tw(more, u) > room) break
+                    first = more; i++
+                }
+                if (first.isEmpty() || i >= words.size) listOf(fit(osdText, room, u))
+                else listOf(first, fit(words.drop(i).joinToString(" "), room, u))
+            }
+            val w = lines.maxOf { tw(it, u) } + 16 * u
+            val h = (20 + 12 * (lines.size - 1)) * u
             val x = floor((width - w) / 2 / u) * u
             val y = contentBottom - h - 8 * u
             nine(cv, "list_bg", x, y, w, h, u, 4)
-            txt(cv, t, x + 8 * u, y + 5 * u, u, cTitle)
+            lines.forEachIndexed { k, l -> txt(cv, l, x + 8 * u, y + (5 + 12 * k) * u, u, cTitle) }
             animating = true
         }
         if (now >= volOsdUntil || volOsd < 0) return

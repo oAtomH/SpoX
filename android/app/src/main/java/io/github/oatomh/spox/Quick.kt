@@ -165,7 +165,7 @@ object Quick {
                             // signed out: every like waits for the sign-in, said once, nothing thrown away
                             val at = System.currentTimeMillis() + 60_000
                             wants.keys.forEach { notBefore[it] = at }
-                            if (told.add(uri)) PlayerView.say(ctx, "Sign in to Spotify (Settings) and SpoX sends your likes")
+                            if (told.add(uri)) PlayerView.say(ctx, "Liked here: sign in (Settings) to send it")
                         }
                         r.later -> {
                             // Spotify's limit or no connection: keep it, the heart stays, send it later.
