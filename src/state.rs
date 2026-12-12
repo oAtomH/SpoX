@@ -41,6 +41,8 @@ pub enum Ev {
     SoloistConnected(bool),
     Playlists(Vec<Playlist>),
     Tracks { playlist: String, tracks: Vec<Track>, listable: bool, done: bool },
+    /// Spotify didn't answer for (part of) this list: what was shown before stays
+    TracksFailed { playlist: String },
     Lyrics { uri: String, lyrics: Option<Lyrics> },
     Art { url: String, img: eframe::egui::ColorImage },
     SignedIn(bool),

@@ -655,6 +655,16 @@ impl App {
                     self.apply_view();
                 }
             }
+            Ev::TracksFailed { playlist } => {
+                if self.sel.as_ref().map(|p| p.uri == playlist).unwrap_or(false) {
+                    // the copy from last time comes back (the pages that did arrive aren't the whole list)
+                    if let Some(c) = load_tracks_cache(&playlist) {
+                        self.tracks_all = c;
+                    }
+                    self.tracks_loading = false;
+                    self.apply_view();
+                }
+            }
             Ev::Lyrics { uri, lyrics } => {
                 if uri == self.lyrics_uri {
                     self.lyrics = lyrics;

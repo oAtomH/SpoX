@@ -283,14 +283,14 @@ impl Api {
         let url = if path.starts_with("http") { path.to_string() } else { format!("{}{}", API, path) };
         for attempt in 0..3 {
             // a long wait for this kind of request: don't sit through it, fail now
-            if cool_until(path) - now_ms() > 60_000 {
+            if cool_until(path, "GET") - now_ms() > 60_000 {
                 return Err("Spotify asked SpoX to wait".into());
             }
-            wait_cool(path, 30);
+            wait_cool(path, "GET", 30);
             let tok = self.token()?;
             match net::agent().get(&url).set("Authorization", &format!("Bearer {}", tok)).call() {
                 Ok(r) => return r.into_json().map_err(|e| e.to_string()),
-                Err(ureq::Error::Status(429, r)) => limited(r, path),
+                Err(ureq::Error::Status(429, r)) => limited(r, path, "GET"),
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => {
                     self.cfg.lock().unwrap().token_expires = 0;
                 }
@@ -317,7 +317,7 @@ impl Api {
         match net::agent().get(&format!("{}{}", API, path)).set("Authorization", &format!("Bearer {}", tok)).call() {
             Ok(r) => r.into_json().ok(),
             Err(ureq::Error::Status(429, r)) => {
-                limited(r, path);
+                limited(r, path, "GET");
                 None
             }
             Err(_) => None,
@@ -330,11 +330,11 @@ impl Api {
 
     fn send(&self, method: &str, path: &str, body: Option<Value>) -> Result<(), String> {
         for attempt in 0..3 {
-            let left = cool_until(path) - now_ms();
+            let left = cool_until(path, method) - now_ms();
             if left > 60_000 {
                 return Err(format!("Spotify's limit, try again in {}", wait_words(left / 1000)));
             }
-            wait_cool(path, 30);
+            wait_cool(path, method, 30);
             let tok = self.token()?;
             let req = net::agent().request(method, &format!("{}{}", API, path)).set("Authorization", &format!("Bearer {}", tok));
             let r = match &body {
@@ -343,7 +343,7 @@ impl Api {
             };
             match r {
                 Ok(_) => return Ok(()),
-                Err(ureq::Error::Status(429, r)) => limited(r, path),
+                Err(ureq::Error::Status(429, r)) => limited(r, path, method),
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => {
                     // the access token ran out early: get a new one and try once more
                     self.cfg.lock().unwrap().token_expires = 0;
@@ -373,7 +373,7 @@ impl Api {
                 if !RETRY.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     let api = self.clone();
                     std::thread::spawn(move || {
-                        let wait = (cool_until("/me") - now_ms()).clamp(5 * 60_000, 24 * 3600_000);
+                        let wait = (cool_until("/me", "GET") - now_ms()).clamp(5 * 60_000, 24 * 3600_000);
                         std::thread::sleep(Duration::from_millis(wait as u64 + 5_000));
                         RETRY.store(false, std::sync::atomic::Ordering::SeqCst);
                         api.me();
@@ -526,6 +526,16 @@ impl Api {
                         next = None;
                     }
                     let _ = self.ev.send(Ev::Tracks { playlist: p.uri.clone(), tracks: all.clone(), listable, done: next.is_none() });
+                    self.ctx.request_repaint();
+                }
+                Err(e) if !e.starts_with("http 40") => {
+                    // Spotify's limit, no connection, its servers: that's "not now", not "not yours".
+                    // The copy from last time stays (it was swapped for the pages that did arrive,
+                    // under "Spotify only lists songs of playlists you own").
+                    web_log(&format!("list {} not updated: {}", p.name, e));
+                    let limit = e.contains("wait") || e.contains("limit");
+                    let _ = self.ev.send(Ev::TracksFailed { playlist: p.uri.clone() });
+                    let _ = self.ev.send(Ev::Osd(if limit { "SPOTIFY'S LIMIT: LIST NOT UPDATED".into() } else { "NO ANSWER FROM SPOTIFY: LIST NOT UPDATED".into() }));
                     self.ctx.request_repaint();
                 }
                 Err(_) => {
@@ -705,10 +715,14 @@ fn handle(api: &Api, cfg: &Shared, ev: &Sender<Ev>, ctx: &egui::Context, req: Re
                         let _ = ev.send(Ev::Liked { uri, liked: on });
                         let _ = ev.send(Ev::Osd(if on { "SAVED TO LIKED SONGS".into() } else { "REMOVED FROM LIKED SONGS".into() }));
                     }
+                    // Spotify didn't take it: the heart goes back to what Spotify has (it stayed
+                    // filled before, and the next press then sent the opposite)
                     Err(e) if e.contains("403") || e.contains("401") => {
+                        let _ = ev.send(Ev::Liked { uri, liked: !on });
                         let _ = ev.send(Ev::Osd("SIGN IN AGAIN (MENU) TO ENABLE LIKES".into()));
                     }
                     Err(e) => {
+                        let _ = ev.send(Ev::Liked { uri, liked: !on });
                         let _ = ev.send(Ev::Osd(format!("LIKE FAILED: {}", e)));
                     }
                 }
@@ -893,15 +907,23 @@ fn now_ms() -> i64 {
 }
 
 /// The kind of request: the first part of its path (search, me, playlists, ...).
-fn bucket(path: &str) -> String {
+/// Changes (a like, + / -, play) are their own kind: when Spotify puts *asking* on hold ("is this
+/// song liked?", reading a playlist), the like you press is still sent. Before, one "slow down"
+/// on a background read made SpoX refuse every like, + / - and play by itself for the whole wait.
+fn bucket(path: &str, method: &str) -> String {
     let p = path.strip_prefix(API).unwrap_or(path);
     let p = p.trim_start_matches('/');
     let first = p.split(['/', '?']).next().unwrap_or("");
-    if first == "me" {
+    let kind = if first == "me" {
         // /me/library, /me/player, /me/playlists... each its own
         p.split(['/', '?']).take(2).collect::<Vec<_>>().join("/")
     } else {
         first.to_string()
+    };
+    if method == "GET" {
+        kind
+    } else {
+        format!("{} changes", kind)
     }
 }
 
@@ -916,21 +938,21 @@ fn wait_words(s: i64) -> String {
     }
 }
 
-fn cool_until(path: &str) -> i64 {
-    let b = bucket(path);
+fn cool_until(path: &str, method: &str) -> i64 {
+    let b = bucket(path, method);
     COOLS.lock().unwrap().iter().find(|(k, _)| *k == b).map(|(_, t)| *t).unwrap_or(0)
 }
 
 /// Searching is on hold (for the shuffle log).
 pub fn cooling_now() -> bool {
-    now_ms() < cool_until("/search")
+    now_ms() < cool_until("/search", "GET")
 }
 
 fn cooling(path: &str) -> bool {
-    now_ms() < cool_until(path)
+    now_ms() < cool_until(path, "GET")
 }
 
-fn limited(r: ureq::Response, path: &str) {
+fn limited(r: ureq::Response, path: &str, method: &str) {
     let raw: Option<i64> = r.header("Retry-After").and_then(|s| s.parse().ok());
     let body = r.into_string().unwrap_or_default();
     let quota = body.contains("QUOTA_EXCEEDED");
@@ -940,7 +962,7 @@ fn limited(r: ureq::Response, path: &str) {
         (None, true) => 6 * 3600,
         (None, false) => 5,
     };
-    let b = bucket(path);
+    let b = bucket(path, method);
     {
         let mut c = COOLS.lock().unwrap();
         let until = now_ms() + wait * 1000;
@@ -959,8 +981,8 @@ pub fn limit_left() -> (i64, String) {
 }
 
 /// Waits out a cool-down for this kind of request (at most `max_s` seconds) before something you pressed.
-fn wait_cool(path: &str, max_s: i64) {
-    let until = cool_until(path).min(now_ms() + max_s * 1000);
+fn wait_cool(path: &str, method: &str, max_s: i64) {
+    let until = cool_until(path, method).min(now_ms() + max_s * 1000);
     while now_ms() < until {
         std::thread::sleep(Duration::from_millis(250));
     }

@@ -79,6 +79,28 @@ pub fn knows(name: &str, artists: &str) -> Option<bool> {
     Some(k.1.contains(&key(name, artists)))
 }
 
+/// Liked Songs (as keys), read from Spotify at most every 3 hours. It was read in full at every
+/// start of SpoX and again every time a song or list was started (20 requests for 1000 songs,
+/// each time), which used up the allowance the PC and the phone share. Two callers at once
+/// share one read.
+fn liked_keys(api: &crate::web::Api) -> Vec<String> {
+    static CACHE: Mutex<(i64, Vec<String>)> = Mutex::new((0, Vec::new()));
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_ms();
+    if c.0 != 0 && now - c.0 < 3 * 3600_000 {
+        return c.1.clone();
+    }
+    let liked: Vec<String> = api.liked_all().iter().map(|t| key(&t.name, &t.artists)).collect();
+    if liked.is_empty() {
+        // nothing came back (Spotify's limit, no connection): what was read before stays, and
+        // it's asked again in 10 minutes
+        c.0 = now - 3 * 3600_000 + 600_000;
+    } else {
+        *c = (now, liked);
+    }
+    c.1.clone()
+}
+
 /// (Re)loads the list in the background from your Spotify account.
 pub fn load_known(api: crate::web::Api) {
     std::thread::spawn(move || {
@@ -96,7 +118,8 @@ pub fn load_known(api: crate::web::Api) {
                 }
             }
         }
-        for t in api.liked_all().iter().chain(api.recent().iter()) {
+        keys.extend(liked_keys(&api));
+        for t in api.recent().iter() {
             keys.insert(key(&t.name, &t.artists));
         }
         let mut k = known_set().lock().unwrap();
@@ -1097,8 +1120,8 @@ impl Engine {
                 }
             }
             lib.lock().unwrap().extend(keys);
-            let liked = api.liked_all();
-            lib.lock().unwrap().extend(liked.iter().map(|t| key(&t.name, &t.artists)));
+            let liked = liked_keys(&api);
+            lib.lock().unwrap().extend(liked);
         });
     }
 
