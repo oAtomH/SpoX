@@ -3,6 +3,7 @@ package io.github.oatomh.spox
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -344,8 +345,13 @@ object Web {
     /** Something you asked for: waits out a cool-down, and tries once more after a 429. */
     fun get(path: String): JSONObject? = runCatching {
         val r = ask("GET", path, null)
+        lastCode.set(r.code)
         if (r.ok) parse(r.text) else null
     }.getOrNull()
+
+    /** How Spotify answered this thread's last [get] (to tell "not now" from "no"). */
+    private val lastCode = ThreadLocal<Int>()
+    fun lastWasLater() = (lastCode.get() ?: 0).let { it == 0 || it == 429 || it >= 500 }
 
     fun send(method: String, path: String, body: JSONObject? = null): Boolean = ask(method, path, body).ok
 
@@ -379,12 +385,17 @@ object Web {
         if (s.isNullOrEmpty() || s == "null") 0L else java.time.Instant.parse(s).toEpochMilli()
     }.getOrDefault(0L)
 
-    fun playlists(): List<Item> {
+    fun playlists(): List<Item> = readPlaylists(false).orEmpty()
+
+    /** All your playlists, or null when Spotify didn't answer for (part of) them. */
+    fun playlistsOrNull(): List<Item>? = readPlaylists(true)
+
+    private fun readPlaylists(whole: Boolean): List<Item>? {
         val out = mutableListOf(Item("liked", "Liked Songs", "your saved songs", "liked"))
         var next: String? = "/me/playlists?limit=50"
         while (next != null) {
-            val v = get(next) ?: break
-            val items = v.optJSONArray("items") ?: break
+            val v = get(next) ?: if (whole) return null else break
+            val items = v.optJSONArray("items") ?: if (whole) return null else break
             for (i in 0 until items.length()) {
                 val p = items.optJSONObject(i) ?: continue
                 val total = p.optJSONObject("items")?.optInt("total") ?: p.optJSONObject("tracks")?.optInt("total") ?: 0
@@ -509,6 +520,7 @@ object Web {
             if (set == null) playlistCache[context] = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
             playlistAt[context] = now
             thread { runCatching {
+                val began = SystemClock.elapsedRealtime()
                 val id = context.substringAfterLast(':')
                 val snap = get("/playlists/$id?fields=snapshot_id")?.optString("snapshot_id").orEmpty()
                 if (context in playlistLoaded && snap.isNotEmpty() && snap == playlistSnap[context]) return@thread
@@ -516,8 +528,14 @@ object Web {
                 if (uris == null) {
                     // Spotify didn't answer (its limit, no connection). Before, this counted as an
                     // empty playlist: every song showed "+", never "-". Now it stays unknown (or
-                    // as last read) and is asked again in a minute.
-                    playlistAt[context] = now - 600_000 + 60_000
+                    // as last read) and is asked again in a minute. A plain "no" (a playlist
+                    // Spotify doesn't let apps read) is asked again in ten minutes, as before.
+                    if (lastWasLater()) playlistAt[context] = System.currentTimeMillis() - 600_000 + 60_000
+                    return@thread
+                }
+                // a + / - pressed while this was being read: the read is already out of date
+                if ((playlistTouched[context] ?: 0L) >= began) {
+                    playlistAt[context] = System.currentTimeMillis() - 600_000 + 5_000
                     return@thread
                 }
                 playlistCache[context]?.let { s -> s.retainAll(uris.toSet()); s.addAll(uris) }
@@ -530,28 +548,27 @@ object Web {
     }
     /** Optimistic change (the button flips at once; [addTo]/[removeFrom] confirm it). */
     fun markInPlaylist(context: String, uri: String, inside: Boolean) {
+        playlistTouched[context] = SystemClock.elapsedRealtime()
         playlistCache[context]?.let { if (inside) it.add(uri) else it.remove(uri) }
         changed()
     }
+    private val playlistTouched = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val playlistLoaded = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
 
     /** Spotify didn't know the address or the wording (its API changed names in 2026): the older
      *  one is worth a try. Its limit, no connection or "not your playlist" are not. */
     private fun otherWording(r: Reply) = r.code == 400 || r.code == 404 || r.code == 405
 
-    /** After a change of ours the playlist has a new version: remember it, so the next check
-     *  doesn't read the whole list again for a change SpoX made itself. */
-    private fun changedBySpox(context: String, r: Reply) {
-        val snap = runCatching { JSONObject(r.text).optString("snapshot_id") }.getOrDefault("")
-        if (snap.isNotEmpty()) playlistSnap[context] = snap else playlistSnap.remove(context)
-    }
+    /** After a change of ours the playlist has a new version. The next check reads the list
+     *  once more: something added on another device just before would otherwise stay unseen. */
+    private fun changedBySpox(context: String) { playlistTouched[context] = SystemClock.elapsedRealtime() }
 
     fun addTo(context: String, uri: String): Reply {
         val id = context.substringAfterLast(':')
         val body = JSONObject().put("uris", JSONArray().put(uri))
         var r = change("add to $id", "POST", "/playlists/$id/items", body)
         if (otherWording(r)) change("add to $id (old address)", "POST", "/playlists/$id/tracks", body).let { if (it.ok) r = it }
-        if (r.ok) { playlistCache[context]?.add(uri); changedBySpox(context, r) }
+        if (r.ok) { playlistCache[context]?.add(uri); changedBySpox(context) }
         return r
     }
 
@@ -561,7 +578,7 @@ object Web {
         var r = change("remove from $id", "DELETE", "/playlists/$id/items", JSONObject().put("items", one))
         if (otherWording(r)) change("remove from $id (old wording)", "DELETE", "/playlists/$id/items", JSONObject().put("tracks", one)).let { if (it.ok) r = it }
         if (otherWording(r)) change("remove from $id (old address)", "DELETE", "/playlists/$id/tracks", JSONObject().put("tracks", one)).let { if (it.ok) r = it }
-        if (r.ok) { playlistCache[context]?.remove(uri); changedBySpox(context, r) }
+        if (r.ok) { playlistCache[context]?.remove(uri); changedBySpox(context) }
         return r
     }
 
@@ -601,6 +618,8 @@ object Web {
     private fun playOnPhone(body: JSONObject): Boolean {
         val until = System.currentTimeMillis() + 25_000
         while (System.currentTimeMillis() < until) {
+            // Spotify put play commands on hold for a long time: don't keep asking for the device list
+            if (holdSeconds("/me/player/play", "PUT") > 60) return false
             val dev = phoneDevice()
             if (dev != null && send("PUT", "/me/player/play?device_id=${enc(dev)}", body)) return true
             phoneId = "" // not listed yet, or its id changed: look it up again

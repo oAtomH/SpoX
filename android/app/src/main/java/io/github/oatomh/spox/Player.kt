@@ -83,6 +83,7 @@ object Player {
         }
         engine = io.github.oatomh.spox.engine.Engine.get(app).also { it.now.listeners += engineChanged }
         Web.init(app)
+        Quick.wake(app) // likes that were still waiting for Spotify when SpoX last closed
         Stats.init(app)
         Smart.init(app)
         Smart.listeners += { main.post { refresh() } }

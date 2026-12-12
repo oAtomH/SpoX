@@ -1042,22 +1042,35 @@ class PlayerView(ctx: Context) : View(ctx) {
         }
     }.getOrNull()
 
-    private fun load(p: Page, key: String?, f: () -> List<Web.Item>) {
+    /** [f] gives null when Spotify didn't answer for (part of) the list: the copy from last time
+     *  stays then, instead of being swapped for half a list (or for nothing but Liked Songs). */
+    private fun load(p: Page, key: String?, f: () -> List<Web.Item>?) {
         // the copy from last time straight away, then Spotify's newest in the background
         key?.let { k -> loadList(k)?.let { if (it.isNotEmpty()) { p.items = it; p.loading = true } } }
         kotlin.concurrent.thread {
-            val r = runCatching(f).getOrDefault(emptyList())
+            val r = runCatching(f).getOrNull()
+            val later = Web.lastWasLater()
             post {
-                if (r.isNotEmpty() || p.items.isEmpty()) p.items = r
+                if (r != null && (r.isNotEmpty() || p.items.isEmpty())) p.items = r
                 p.loading = false
-                if (key != null && r.isNotEmpty()) kotlin.concurrent.thread { saveList(key, r) }
+                if (r == null) {
+                    val hold = maxOf(Web.holdSeconds("/playlists/"), Web.holdSeconds("/me/tracks"), Web.holdSeconds("/me/playlists"))
+                    if (isAttachedToWindow && tab == Tab.LIBRARY && pages.lastOrNull() === p) say(when {
+                        !later -> "Spotify doesn't let SpoX read this list"
+                        hold > 0 && p.items.isNotEmpty() -> "Spotify's limit: showing the copy from last time"
+                        hold > 0 -> "Spotify's limit: try again in ${Web.waitWords(hold)}"
+                        p.items.isNotEmpty() -> "Couldn't reach Spotify: showing the copy from last time"
+                        else -> "Couldn't reach Spotify"
+                    })
+                }
+                if (key != null && r != null && r.isNotEmpty()) kotlin.concurrent.thread { saveList(key, r) }
                 invalidate()
             }
         }
     }
 
     /** Opens a list (or search results) on top of the library. */
-    fun openPage(title: String, list: Web.Item?, f: () -> List<Web.Item>) {
+    fun openPage(title: String, list: Web.Item?, f: () -> List<Web.Item>?) {
         pages.lastOrNull()?.scroll = scroll
         val saved = list?.let { libPrefs.getString("sort:" + it.uri, null) }
         val p = Page(title, list, sort = saved ?: if (list?.kind == "album" || list == null) "custom" else "added")
@@ -1127,14 +1140,14 @@ class PlayerView(ctx: Context) : View(ctx) {
     private fun restoreLibrary() {
         val top = Page("Library", null, sort = libPrefs.getString("top_sort", "custom") ?: "custom", filter = "")
         pages += top
-        load(top, "library") { Web.playlists() }
+        load(top, "library") { Web.playlistsOrNull() }
         val o = libPrefs.getString("open", null)?.let { runCatching { org.json.JSONArray(it) }.getOrNull() } ?: return
         val item = Web.Item(o.optString(0), o.optString(1), "", o.optString(2), o.optString(3))
         val p = Page(item.title, item, sort = libPrefs.getString("sort:" + item.uri, null) ?: if (item.kind == "album") "custom" else "added",
             filter = "", scroll = libPrefs.getFloat("open_scroll", 0f))
         pages += p
         if (tab == Tab.LIBRARY) scroll = p.scroll
-        load(p, item.uri) { Web.tracks(item) }
+        load(p, item.uri) { Web.tracksOrNull(item) }
     }
 
     private fun drawLibrary(cv: Canvas) {
@@ -1271,7 +1284,7 @@ class PlayerView(ctx: Context) : View(ctx) {
             id.startsWith("lib:") -> libItem(id)?.let { item ->
                 when (item.kind) {
                     "stat", "header" -> {}
-                    "playlist", "liked", "album" -> openPage(item.title, item) { Web.tracks(item) }
+                    "playlist", "liked", "album" -> openPage(item.title, item) { Web.tracksOrNull(item) }
                     "artist" -> Player.playUri(item.uri)
                     else -> {
                         val l = p.list
@@ -1630,7 +1643,9 @@ class PlayerView(ctx: Context) : View(ctx) {
     private var otherAt = 0L
     private fun otherDevice(): String {
         val now = SystemClock.elapsedRealtime()
-        if (Web.signedIn && now - otherAt > 15_000) {
+        // once a minute (it was every 15 s: 240 requests an hour with the player open, out of
+        // the allowance the PC and the phone share)
+        if (Web.signedIn && now - otherAt > 60_000) {
             otherAt = now
             kotlin.concurrent.thread { val d = Web.activeDevice(); post { otherName = d?.name.orEmpty(); invalidate() } }
         }

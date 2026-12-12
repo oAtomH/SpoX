@@ -5,7 +5,6 @@ import io.github.oatomh.spox.engine.Engine
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
@@ -21,9 +20,11 @@ object Quick {
     @Volatile private var likedFor = ""
     @Volatile private var liked: Boolean? = null
     @Volatile private var likedAt = 0L
-    /** Goes up with every tap and every answer to one: an "is it liked?" answer that was asked
-     *  for before that is out of date and must not undo the tap. */
-    private val taps = AtomicInteger()
+    /** When each song's heart was last changed here (a tap, or Spotify's answer to one): an
+     *  "is it liked?" answer that was asked for before that is out of date and must not undo it.
+     *  Per song, so a tap on one song never throws away the answer for another. */
+    private val touched = ConcurrentHashMap<String, Long>()
+    private fun touch(uri: String) { touched[uri] = android.os.SystemClock.elapsedRealtime() }
 
     // What you pressed and Spotify hasn't confirmed yet: song -> liked or not. Kept on the phone
     // (also across restarts) until Spotify has it.
@@ -54,8 +55,27 @@ object Quick {
         }
     }
 
-    private fun save(ctx: Context) {
+    private val saveLock = Any()
+    /** One after the other, so an older copy can never be written over a newer one. */
+    private fun save(ctx: Context) = synchronized(saveLock) {
         runCatching { prefs(ctx).edit().putString("wants", JSONObject(wants.toMap()).toString()).apply() }
+    }
+
+    /** SpoX started, or you signed in: send the likes that were still waiting. */
+    fun wake(ctx: Context) {
+        val app = ctx.applicationContext
+        thread { runCatching { load(app); if (wants.isNotEmpty()) work(app) } }
+    }
+
+    private val retry = java.util.concurrent.atomic.AtomicReference<Runnable?>()
+    /** Something is still waiting: come back when its wait is over (also with the screen off or
+     *  the app in the background, as long as SpoX runs). */
+    private fun comeBack(ctx: Context) {
+        val next = wants.keys.minOfOrNull { notBefore[it] ?: 0L } ?: return
+        val wait = (next - System.currentTimeMillis()).coerceIn(5_000, 3600_000)
+        val r = Runnable { work(ctx) }
+        retry.getAndSet(r)?.let { main.removeCallbacks(it) }
+        main.postDelayed(r, wait)
     }
 
     /** The heart changed: the notification / lock screen and the open app redraw. Always on the
@@ -70,7 +90,7 @@ object Quick {
     }
 
     /** Likes Spotify hasn't taken yet (for Settings). */
-    fun waiting() = wants.size
+    fun waiting(ctx: Context): Int { load(ctx); return wants.size }
 
     private fun ready(now: Long = System.currentTimeMillis()) = wants.keys.firstOrNull { (notBefore[it] ?: 0) <= now }
 
@@ -81,16 +101,25 @@ object Quick {
         load(ctx)
         // likes still waiting for Spotify: try again when their wait is over
         if (wants.isNotEmpty() && !working.get() && ready() != null) work(ctx)
-        // what you pressed is what shows, until Spotify has it
-        wants[uri]?.let { return it }
         val now = System.currentTimeMillis()
+        // what you pressed is what shows, until Spotify has it
+        wants[uri]?.let { w ->
+            if (likedFor != uri) { likedFor = uri; liked = w; likedAt = now }
+            return w
+        }
         if (uri != likedFor || now - likedAt > 600_000) {
             if (uri != likedFor) liked = null
             likedFor = uri; likedAt = now
-            val asked = taps.get()
+            val asked = android.os.SystemClock.elapsedRealtime()
             thread { runCatching {
                 val r = Web.isLiked(uri.substringAfterLast(':'))
-                if (r != null && likedFor == uri && taps.get() == asked && !wants.containsKey(uri) && r != liked) { liked = r; show(ctx) }
+                if (likedFor != uri) return@thread
+                when {
+                    // Spotify didn't answer: ask again in a minute, not in ten
+                    r == null -> likedAt = System.currentTimeMillis() - 540_000
+                    (touched[uri] ?: 0L) >= asked || wants.containsKey(uri) -> {}
+                    r != liked -> { liked = r; show(ctx) }
+                }
             } }
         }
         return if (uri == likedFor) liked else null
@@ -102,7 +131,7 @@ object Quick {
         val uri = trackUri(ctx) ?: return
         load(ctx)
         val known = wants[uri] ?: (if (likedFor == uri) liked else null) ?: false
-        taps.incrementAndGet()
+        touch(uri)
         wants[uri] = !known
         notBefore.remove(uri); tries.remove(uri); told.remove(uri)
         save(ctx)
@@ -111,7 +140,8 @@ object Quick {
     }
 
     /** Sends what's waiting, one after the other (taps while Spotify answers: the last one wins). */
-    private fun work(ctx: Context) {
+    private fun work(ctx0: Context) {
+        val ctx = ctx0.applicationContext
         if (!working.compareAndSet(false, true)) return
         thread {
             try {
@@ -122,7 +152,7 @@ object Quick {
                     val still = wants[uri] == want
                     when {
                         r.ok -> {
-                            taps.incrementAndGet()
+                            touch(uri)
                             if (likedFor == uri) { liked = want; likedAt = System.currentTimeMillis() }
                             // pressed again while Spotify answered: it stays, and the loop sends the newer one
                             if (wants.remove(uri, want)) {
@@ -131,10 +161,18 @@ object Quick {
                             }
                         }
                         !still -> {}
+                        r.code == -1 -> {
+                            // signed out: every like waits for the sign-in, said once, nothing thrown away
+                            val at = System.currentTimeMillis() + 60_000
+                            wants.keys.forEach { notBefore[it] = at }
+                            if (told.add(uri)) PlayerView.say(ctx, "Sign in to Spotify (Settings) and SpoX sends your likes")
+                        }
                         r.later -> {
-                            // Spotify's limit or no connection: keep it, the heart stays, send it later
+                            // Spotify's limit or no connection: keep it, the heart stays, send it later.
+                            // Each try waits longer (also when Spotify keeps saying "in a few seconds").
                             val n = tries.merge(uri, 1) { a, b -> a + b } ?: 1
-                            val wait = if (r.code == 429) r.waitS.coerceAtLeast(5) * 1000 + 500 else (30_000L shl n.coerceAtMost(7)).coerceAtMost(3600_000)
+                            val step = if (r.code == 429) (5_000L shl (n - 1).coerceIn(0, 9)) else (30_000L shl n.coerceAtMost(7))
+                            val wait = maxOf(if (r.code == 429) r.waitS * 1000 + 500 else 0L, step).coerceAtMost(if (r.code == 429) 24 * 3600_000L else 3600_000L)
                             notBefore[uri] = System.currentTimeMillis() + wait
                             if (told.add(uri)) PlayerView.say(ctx, (if (want) "Liked here: " else "Removed here: ") + when (r.code) {
                                 429 -> "Spotify's limit, sent in ${Web.waitWords(r.waitS)}"
@@ -143,9 +181,9 @@ object Quick {
                             })
                         }
                         else -> {
-                            // a real no (signed out, not allowed): the heart goes back, with Spotify's reason
+                            // a real no (not allowed): the heart goes back, with Spotify's reason
                             wants.remove(uri, want); notBefore.remove(uri); tries.remove(uri); told.remove(uri)
-                            taps.incrementAndGet()
+                            touch(uri)
                             if (likedFor == uri) liked = !want
                             PlayerView.say(ctx, "Couldn't change Liked Songs: ${r.why()}")
                         }
@@ -156,8 +194,8 @@ object Quick {
             } finally {
                 working.set(false)
             }
-            // a tap that came in just as the loop ended
-            if (ready() != null) work(ctx)
+            // a tap that came in just as the loop ended; else come back when the waiting ones are due
+            if (ready() != null) work(ctx) else comeBack(ctx)
         }
     }
 
