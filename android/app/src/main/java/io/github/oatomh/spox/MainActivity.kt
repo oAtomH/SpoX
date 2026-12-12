@@ -53,7 +53,8 @@ class MainActivity : Activity() {
                 "#Spotify account (library, search, likes)" to "",
                 "Account" to if (Web.signedIn) Web.userName().ifEmpty { "signed in" } else Web.status.ifEmpty { "sign in..." },
                 "Client ID" to if (Web.clientId().isEmpty()) "add..." else "set (change...)",
-                "Spotify requests" to Web.limitLeft().let { (l, what) -> when { l == 0L -> "ok"; l < 120 -> "$what waits ${l}s"; l < 7200 -> "$what waits ${l / 60}m"; else -> "$what waits ${l / 3600}h ${l % 3600 / 60}m" } },
+                "Spotify requests" to Web.limitLeft().let { (l, what) -> if (l == 0L) "ok" else "$what waits ${Web.waitWords(l)}" } +
+                    Quick.waiting().let { n -> if (n == 0) "" else if (n == 1) " · 1 like waiting" else " · $n likes waiting" },
                 "Last.fm scrobbling" to if (Stats.lastfmOn()) Stats.lastfmUser() else "connect...",
                 "#Look" to "",
                 "Colour pack" to Skin.packName(this),
@@ -141,8 +142,14 @@ class MainActivity : Activity() {
                 "Engine report" -> {
                     val eng = io.github.oatomh.spox.engine.Engine.get(this)
                     getSystemService(android.content.ClipboardManager::class.java)
-                        .setPrimaryClip(android.content.ClipData.newPlainText("SpoX Engine report", eng.reportText()))
+                        .setPrimaryClip(android.content.ClipData.newPlainText("SpoX Engine report", eng.reportText() + "\n\n" + spotifyReport()))
                     view.say("Engine report copied")
+                }
+                // what Spotify answered to your likes and + / -, and its "slow down" waits
+                "Spotify requests" -> {
+                    getSystemService(android.content.ClipboardManager::class.java)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("SpoX Spotify report", spotifyReport()))
+                    view.say("Spotify report copied")
                 }
                 "Font" -> {
                     val has = Skin.customFontFile(this).exists()
@@ -245,6 +252,11 @@ class MainActivity : Activity() {
 
     private var cacheTxt = ""
     private var cacheAt = 0L
+    /** For "paste it to Claude": the newest Spotify answers to likes and + / -, and its waits. */
+    private fun spotifyReport(): String = "== Spotify requests (likes, + / -, waits), SpoX ${packageManager.getPackageInfo(packageName, 0).versionName} ==\n" +
+        "signed in: ${Web.signedIn}, likes waiting: ${Quick.waiting()}, on hold: ${Web.limitLeft().let { (l, w) -> if (l == 0L) "nothing" else "$w for ${Web.waitWords(l)}" }}\n" +
+        Web.notesText().ifEmpty { "(nothing yet since SpoX started)" }
+
     private fun cacheText(): String {
         val eng = io.github.oatomh.spox.engine.Engine.get(this)
         val max = eng.cacheMb()

@@ -151,13 +151,25 @@ object Web {
         ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
+    /** Spotify's sign-in server said this sign-in is no longer valid (not: no connection). */
+    @Volatile private var revoked = false
+
     private fun form(url: String, fields: Map<String, String>): JSONObject? = runCatching {
         val c = URL(url).openConnection() as HttpURLConnection
         c.requestMethod = "POST"
         c.doOutput = true
+        // without these a sign-in server that never answers would hold up every later request
+        c.connectTimeout = 10000; c.readTimeout = 15000
         c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
         c.outputStream.write(fields.entries.joinToString("&") { "${it.key}=${enc(it.value)}" }.toByteArray())
-        if (c.responseCode !in 200..299) null else JSONObject(c.inputStream.bufferedReader().readText())
+        val code = c.responseCode
+        if (code in 200..299) JSONObject(c.inputStream.bufferedReader().readText())
+        else {
+            val body = runCatching { c.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
+            if (code == 400 && body.contains("invalid_grant")) revoked = true
+            note("sign-in server: $code ${errorWords(body)}")
+            null
+        }
     }.getOrNull()
 
     private fun exchange(code: String, verifier: String) {
@@ -180,10 +192,53 @@ object Web {
     private fun token(): String? {
         if (!signedIn) return null
         if (System.currentTimeMillis() < prefs.getLong("expires", 0)) return prefs.getString("access", null)
+        revoked = false
         val v = form("https://accounts.spotify.com/api/token", mapOf("grant_type" to "refresh_token",
-            "refresh_token" to prefs.getString("refresh", "").orEmpty(), "client_id" to clientId())) ?: return null
+            "refresh_token" to prefs.getString("refresh", "").orEmpty(), "client_id" to clientId()))
+        if (v == null) {
+            // Spotify threw the sign-in away (they last about 6 months, or you removed SpoX's access):
+            // show "sign in..." instead of failing quietly on everything
+            if (revoked) { signOut(); status = "Spotify signed SpoX out: sign in again"; changed() }
+            return null
+        }
         store(v)
         return v.optString("access_token")
+    }
+
+    // ---- what happened, for the report (Settings > SpoX Engine > copy report) ------------------
+
+    private val notes = java.util.ArrayDeque<String>()
+
+    /** One line about a Spotify request that mattered (a like, + / -, a "slow down"), newest last. */
+    fun note(s: String) {
+        val line = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.ROOT).format(java.util.Date()) + " " + s
+        synchronized(notes) { notes.addLast(line); while (notes.size > 60) notes.removeFirst() }
+    }
+    fun notesText(): String = synchronized(notes) { notes.joinToString("\n") }
+
+    private fun errorWords(body: String): String = runCatching {
+        val o = JSONObject(body)
+        (o.optJSONObject("error")?.optString("message") ?: o.optString("error_description").ifEmpty { o.optString("error") }).take(80)
+    }.getOrDefault("")
+
+    /** 51770 -> "14h 22m" */
+    fun waitWords(s: Long): String = when { s < 120 -> "${s.coerceAtLeast(1)}s"; s < 7200 -> "${s / 60}m"; else -> "${s / 3600}h ${s % 3600 / 60}m" }
+
+    /** What Spotify answered to something you pressed: its code (0: it never got there), its own
+     *  words when it said no, and how long it asked SpoX to wait. */
+    class Reply(val code: Int, val text: String = "", val error: String = "", val waitS: Long = 0) {
+        val ok get() = code in 200..299
+        /** Not a "no": no connection, Spotify's limit or trouble on Spotify's side. Worth sending again. */
+        val later get() = code == 0 || code == 429 || code >= 500
+        /** A few words for the message on screen. */
+        fun why(): String = when {
+            code == 0 -> "no connection"
+            code == 429 -> "Spotify's limit, try again in ${waitWords(waitS)}"
+            code == 401 || code == -1 -> "sign in again in Settings"
+            code >= 500 -> "Spotify has trouble ($code)"
+            error.isNotEmpty() -> "$error ($code)"
+            else -> "Spotify said $code"
+        }
     }
 
     // ---- requests (call these off the main thread) ------------------------------------------
@@ -203,15 +258,21 @@ object Web {
     /** For the engine report / Settings: when Spotify last asked SpoX to slow down. */
     @Volatile var lastLimit = ""
 
-    /** The kind of request: the first part of its path (search, me/library, playlists...). */
-    private fun bucket(path: String): String {
+    /** The kind of request: the first part of its path (search, me/library, playlists...).
+     *  Changes (a like, + / -, play) are their own kind: when Spotify puts *asking* on hold
+     *  ("is this song liked?", reading a playlist), the like you press is still sent. Before,
+     *  one "slow down" on a check made SpoX refuse every like by itself for the whole wait. */
+    private fun bucket(path: String, method: String = "GET"): String {
         val p = path.removePrefix(API).trimStart('/')
         val parts = p.split('/', '?')
-        return if (parts.firstOrNull() == "me") parts.take(2).joinToString("/") else parts.firstOrNull().orEmpty()
+        val kind = if (parts.firstOrNull() == "me") parts.take(2).joinToString("/") else parts.firstOrNull().orEmpty()
+        return if (method == "GET") kind else "$kind changes"
     }
 
-    private fun coolUntil(path: String) = cools[bucket(path)] ?: 0L
+    private fun coolUntil(path: String, method: String = "GET") = cools[bucket(path, method)] ?: 0L
     private fun cooling(path: String) = System.currentTimeMillis() < coolUntil(path)
+    /** Seconds Spotify still wants SpoX to wait before asking this kind of thing again (0: none). */
+    fun holdSeconds(path: String, method: String = "GET") = ((coolUntil(path, method) - System.currentTimeMillis() + 999) / 1000).coerceAtLeast(0)
     /** Searching is on hold. */
     fun searchOnHold() = cooling("/search")
 
@@ -221,29 +282,30 @@ object Web {
         return cools.entries.map { (it.value - now) / 1000 to it.key }.filter { it.first > 0 }.maxByOrNull { it.first } ?: (0L to "")
     }
 
-    private fun limited(c: HttpURLConnection, path: String) {
+    private fun limited(c: HttpURLConnection, path: String, method: String, body: String) {
         val raw = c.getHeaderField("Retry-After")?.toLongOrNull()
-        val body = runCatching { c.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
         val quota = body.contains("QUOTA_EXCEEDED")
         // a used-up quota without a number: leave that kind of request alone for 6 hours
         val wait = raw?.coerceIn(2, 24 * 3600) ?: if (quota) 6 * 3600L else 5L
-        val b = bucket(path)
+        val b = bucket(path, method)
         cools.merge(b, System.currentTimeMillis() + wait * 1000) { a, z -> maxOf(a, z) }
         lastLimit = "Spotify said wait for $b (${if (quota) "quota used up" else "too fast"}) ${wait}s at " +
             java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.ROOT).format(java.util.Date())
+        note("Spotify said wait for $b (${if (quota) "quota used up" else "too fast"}): ${waitWords(wait)}")
     }
 
     /** Waits out a cool-down for this kind of request (up to [maxMs]) before something you pressed. */
-    private fun waitCool(path: String, maxMs: Long = 30_000) {
-        val until = minOf(coolUntil(path), System.currentTimeMillis() + maxMs)
+    private fun waitCool(path: String, method: String = "GET", maxMs: Long = 30_000) {
+        val until = minOf(coolUntil(path, method), System.currentTimeMillis() + maxMs)
         while (System.currentTimeMillis() < until) Thread.sleep(250)
     }
 
     /** A long wait for this kind of request: don't sit through it. */
-    private fun longWait(path: String) = coolUntil(path) - System.currentTimeMillis() > 60_000
+    private fun longWait(path: String, method: String = "GET") = coolUntil(path, method) - System.currentTimeMillis() > 60_000
 
-    private fun raw(method: String, path: String, body: JSONObject?): Pair<Int, String> {
-        val t = token() ?: return -1 to ""
+    private fun raw(method: String, path: String, body: JSONObject?): Reply {
+        // no token: signed out (-1), or the sign-in server couldn't be reached (0: try again later)
+        val t = token() ?: return Reply(if (signedIn) 0 else -1)
         val c = URL(if (path.startsWith("http")) path else API + path).openConnection() as HttpURLConnection
         c.requestMethod = method
         c.setRequestProperty("Authorization", "Bearer $t")
@@ -254,30 +316,45 @@ object Web {
             c.outputStream.write(body.toString().toByteArray())
         } else if (method == "PUT" || method == "POST") { c.doOutput = true; c.setFixedLengthStreamingMode(0) }
         val code = c.responseCode
-        if (code == 429) limited(c, path)
-        val text = if (code in 200..299) c.inputStream.bufferedReader().readText() else ""
-        return code to text
+        if (code in 200..299) return Reply(code, c.inputStream.bufferedReader().readText())
+        // keep Spotify's own words ("Insufficient client scope", "API rate limit exceeded"...)
+        val err = runCatching { c.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
+        if (code == 429) limited(c, path, method, err)
+        return Reply(code, error = errorWords(err), waitS = if (code == 429) holdSeconds(path, method) else 0)
     }
+
+    /** One request, with what goes wrong on the way dealt with: an access token that ran out
+     *  early (a new one, once), and a short "slow down" (waits it out, once). */
+    private fun ask(method: String, path: String, body: JSONObject?): Reply = runCatching {
+        val left = holdSeconds(path, method)
+        if (left > 60) return Reply(429, error = "on hold", waitS = left)
+        waitCool(path, method)
+        var r = raw(method, path, body)
+        if (r.code == 401) {
+            prefs.edit().putLong("expires", 0).apply()
+            r = raw(method, path, body)
+        }
+        if (r.code == 429 && !longWait(path, method)) { waitCool(path, method); r = raw(method, path, body) }
+        r
+    }.getOrElse { Reply(0, error = it.javaClass.simpleName) }
 
     private fun parse(text: String): JSONObject =
         if (text.isBlank()) JSONObject() else if (text.trim().startsWith("[")) JSONObject().put("list", JSONArray(text)) else JSONObject(text)
 
     /** Something you asked for: waits out a cool-down, and tries once more after a 429. */
     fun get(path: String): JSONObject? = runCatching {
-        if (longWait(path)) return null
-        waitCool(path)
-        var r = raw("GET", path, null)
-        if (r.first == 429 && !longWait(path)) { waitCool(path); r = raw("GET", path, null) }
-        if (r.first in 200..299) parse(r.second) else null
+        val r = ask("GET", path, null)
+        if (r.ok) parse(r.text) else null
     }.getOrNull()
 
-    fun send(method: String, path: String, body: JSONObject? = null): Boolean = runCatching {
-        if (longWait(path)) return false
-        waitCool(path)
-        var r = raw(method, path, body)
-        if (r.first == 429 && !longWait(path)) { waitCool(path); r = raw(method, path, body) }
-        r.first in 200..299
-    }.getOrDefault(false)
+    fun send(method: String, path: String, body: JSONObject? = null): Boolean = ask(method, path, body).ok
+
+    /** A change you pressed (like, + / -): the answer with Spotify's reason, written to the report. */
+    private fun change(what: String, method: String, path: String, body: JSONObject? = null): Reply {
+        val r = ask(method, path, body)
+        note("$what: " + if (r.ok) "ok" else "${r.code} ${r.error}".trim() + if (r.code == 429) " (wait ${waitWords(r.waitS)})" else "")
+        return r
+    }
 
     /** Background work (finding new songs): one at a time, at least 1.5 s apart, and nothing at
      *  all while Spotify asks to slow down (it just tries later). */
@@ -286,7 +363,7 @@ object Web {
         val gap = 1500 - (System.currentTimeMillis() - lastBg)
         if (gap > 0) Thread.sleep(gap)
         lastBg = System.currentTimeMillis()
-        runCatching { val r = raw("GET", path, null); if (r.first in 200..299) parse(r.second) else null }.getOrNull()
+        runCatching { val r = raw("GET", path, null); if (r.ok) parse(r.text) else null }.getOrNull()
     }
 
     private fun artists(t: JSONObject) = t.optJSONArray("artists")?.let { a -> (0 until a.length()).joinToString(", ") { a.optJSONObject(it)?.optString("name").orEmpty() } }.orEmpty()
@@ -318,7 +395,12 @@ object Web {
         return out
     }
 
-    fun tracks(list: Item): List<Item> {
+    fun tracks(list: Item): List<Item> = readTracks(list, false).orEmpty()
+
+    /** The whole list, or null when Spotify didn't answer for (part of) it. */
+    fun tracksOrNull(list: Item): List<Item>? = readTracks(list, true)
+
+    private fun readTracks(list: Item, whole: Boolean): List<Item>? {
         val out = mutableListOf<Item>()
         var next: String? = when (list.kind) {
             "liked" -> "/me/tracks?limit=50"
@@ -326,8 +408,8 @@ object Web {
             else -> "/playlists/${list.id}/items?limit=100"
         }
         while (next != null && out.size < 1000) {
-            val v = get(next) ?: break
-            val items = v.optJSONArray("items") ?: break
+            val v = get(next) ?: if (whole) return null else break
+            val items = v.optJSONArray("items") ?: if (whole) return null else break
             for (i in 0 until items.length()) {
                 val e = items.optJSONObject(i) ?: continue
                 val at = time(e.optString("added_at"))
@@ -360,10 +442,9 @@ object Web {
         val uri = enc("spotify:track:$trackId")
         return get("/me/library/contains?uris=$uri")?.optJSONArray("list")?.let { if (it.length() > 0) it.optBoolean(0) else null }
     }
-    fun setLiked(trackId: String, on: Boolean): Boolean {
+    fun setLiked(trackId: String, on: Boolean): Reply {
         val uri = "spotify:track:$trackId"
-        val ok = send(if (on) "PUT" else "DELETE", "/me/library?uris=${enc(uri)}")
-        return ok
+        return change(if (on) "like $trackId" else "unlike $trackId", if (on) "PUT" else "DELETE", "/me/library?uris=${enc(uri)}")
     }
 
     // ---- songs you know, according to Spotify (Liked Songs, the playing playlist, recent plays) ----
@@ -385,11 +466,13 @@ object Web {
 
     fun noteKnown(title: String, artists: String) { known += key(title, artists) }
 
-    /** Loads (or refreshes, every 30 min) Liked Songs + recent plays, and the playing playlist. */
+    /** Loads (or refreshes, every 3 hours) Liked Songs + recent plays, and the playing playlist.
+     *  (It was every 30 minutes: up to 21 requests each time, all day, out of the allowance the
+     *  PC and the phone share. What you like or play on this phone is noted as you go.) */
     fun loadKnown(context: String?) {
         if (!signedIn) return
         val now = System.currentTimeMillis()
-        if (now - knownAt > 30 * 60_000) {
+        if (now - knownAt > 3 * 3600_000L) {
             knownAt = now
             thread {
                 tracks(Item("liked", "", "", "liked")).forEach { known += key(it.title, it.sub) }
@@ -411,9 +494,13 @@ object Web {
 
     private val playlistAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    /** Is the song in this playlist? null while loading / unknown. Re-read every 10 minutes (like
-     *  the heart), so songs added or removed on another device show the right button here too.
-     *  (It was every 2 minutes: a long playlist is 10 requests each time, all day long.) */
+    /** Spotify's version stamp of each playlist read: it only changes when the playlist does. */
+    private val playlistSnap = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Is the song in this playlist? null while loading / unknown. Checked every 10 minutes (like
+     *  the heart), so songs added or removed on another device show the right button here too:
+     *  one small request for the playlist's version, and the whole list again only if it changed
+     *  (it was the whole list every time: 10 requests for a long playlist, all day long). */
     fun inPlaylist(context: String, uri: String): Boolean? {
         if (!context.startsWith("spotify:playlist:")) return null
         val now = System.currentTimeMillis()
@@ -421,14 +508,23 @@ object Web {
         if (set == null || now - (playlistAt[context] ?: 0) > 600_000) {
             if (set == null) playlistCache[context] = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
             playlistAt[context] = now
-            thread {
-                val uris = tracks(Item(context, "", "", "playlist", context.substringAfterLast(':'))).map { it.uri }
-                if (uris.isNotEmpty() || context !in playlistLoaded) {
-                    playlistCache[context]?.let { s -> s.retainAll(uris.toSet()); s.addAll(uris) }
-                    playlistLoaded += context
-                    changed()
+            thread { runCatching {
+                val id = context.substringAfterLast(':')
+                val snap = get("/playlists/$id?fields=snapshot_id")?.optString("snapshot_id").orEmpty()
+                if (context in playlistLoaded && snap.isNotEmpty() && snap == playlistSnap[context]) return@thread
+                val uris = tracksOrNull(Item(context, "", "", "playlist", id))?.map { it.uri }
+                if (uris == null) {
+                    // Spotify didn't answer (its limit, no connection). Before, this counted as an
+                    // empty playlist: every song showed "+", never "-". Now it stays unknown (or
+                    // as last read) and is asked again in a minute.
+                    playlistAt[context] = now - 600_000 + 60_000
+                    return@thread
                 }
-            }
+                playlistCache[context]?.let { s -> s.retainAll(uris.toSet()); s.addAll(uris) }
+                if (snap.isNotEmpty()) playlistSnap[context] = snap else playlistSnap.remove(context)
+                playlistLoaded += context
+                changed()
+            } }
         }
         return if (context in playlistLoaded) uri in (playlistCache[context] ?: return null) else null
     }
@@ -439,22 +535,34 @@ object Web {
     }
     private val playlistLoaded = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
 
-    fun addTo(context: String, uri: String): Boolean {
-        val id = context.substringAfterLast(':')
-        val ok = send("POST", "/playlists/$id/items", JSONObject().put("uris", JSONArray().put(uri))) ||
-            send("POST", "/playlists/$id/tracks", JSONObject().put("uris", JSONArray().put(uri)))
-        if (ok) playlistCache[context]?.add(uri)
-        return ok
+    /** Spotify didn't know the address or the wording (its API changed names in 2026): the older
+     *  one is worth a try. Its limit, no connection or "not your playlist" are not. */
+    private fun otherWording(r: Reply) = r.code == 400 || r.code == 404 || r.code == 405
+
+    /** After a change of ours the playlist has a new version: remember it, so the next check
+     *  doesn't read the whole list again for a change SpoX made itself. */
+    private fun changedBySpox(context: String, r: Reply) {
+        val snap = runCatching { JSONObject(r.text).optString("snapshot_id") }.getOrDefault("")
+        if (snap.isNotEmpty()) playlistSnap[context] = snap else playlistSnap.remove(context)
     }
 
-    fun removeFrom(context: String, uri: String): Boolean {
+    fun addTo(context: String, uri: String): Reply {
+        val id = context.substringAfterLast(':')
+        val body = JSONObject().put("uris", JSONArray().put(uri))
+        var r = change("add to $id", "POST", "/playlists/$id/items", body)
+        if (otherWording(r)) change("add to $id (old address)", "POST", "/playlists/$id/tracks", body).let { if (it.ok) r = it }
+        if (r.ok) { playlistCache[context]?.add(uri); changedBySpox(context, r) }
+        return r
+    }
+
+    fun removeFrom(context: String, uri: String): Reply {
         val id = context.substringAfterLast(':')
         val one = JSONArray().put(JSONObject().put("uri", uri))
-        val ok = send("DELETE", "/playlists/$id/items", JSONObject().put("items", one)) ||
-            send("DELETE", "/playlists/$id/items", JSONObject().put("tracks", one)) ||
-            send("DELETE", "/playlists/$id/tracks", JSONObject().put("tracks", one))
-        if (ok) playlistCache[context]?.remove(uri)
-        return ok
+        var r = change("remove from $id", "DELETE", "/playlists/$id/items", JSONObject().put("items", one))
+        if (otherWording(r)) change("remove from $id (old wording)", "DELETE", "/playlists/$id/items", JSONObject().put("tracks", one)).let { if (it.ok) r = it }
+        if (otherWording(r)) change("remove from $id (old address)", "DELETE", "/playlists/$id/tracks", JSONObject().put("tracks", one)).let { if (it.ok) r = it }
+        if (r.ok) { playlistCache[context]?.remove(uri); changedBySpox(context, r) }
+        return r
     }
 
     // ---- devices: move the music between this phone, your PC, a speaker... (Spotify Connect) ----
