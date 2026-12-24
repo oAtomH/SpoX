@@ -35,7 +35,13 @@ jobs:
           $s = (Get-ChildItem out\released\SpoX-Setup-*.exe).FullName
           Start-Process $s -Wait -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=$PWD\out\installed","/LOG=$PWD\out\setup.log"
           Get-ChildItem out -Recurse -File | Get-FileHash -Algorithm SHA256 | Format-Table Hash, Path -AutoSize | Out-String -Width 250
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: verify
-          path: out
+          path: now
+      - name: Compare
+        shell: pwsh
+        run: |
+          $e = (Get-ChildItem out\installed\SpoX.exe).FullName
+          "exe inside the setup is the released exe: $((Get-FileHash $e).Hash -eq (Get-FileHash out\released\SpoX.exe).Hash)"
+          Get-ChildItem out\installed -Recurse -File | Select-Object FullName, Length | Format-Table | Out-String -Width 200
+          python -I now\tools\compare_exe.py out\released\SpoX.exe out\rebuilt.exe

@@ -25,6 +25,8 @@ jobs:
 
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -41,6 +43,12 @@ jobs:
           path: |
             SpoX.exe
             SpoX-Setup-test.exe
+      # a draft: only the repo's owner can see it, and no updater looks at it
+      - name: Put the files on a draft page
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "test-${{ github.run_id }}" --draft --prerelease --target ${{ github.sha }} --title "SpoX test build (not a release)" --notes "For trying out only." SpoX-Setup-test.exe
       - name: Install, start, close, uninstall
         shell: pwsh
         run: ./tools/windows-tryout.ps1 -Setup SpoX-Setup-test.exe -Out tryout
