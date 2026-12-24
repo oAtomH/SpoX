@@ -1,0 +1,41 @@
+# Rebuilds a released version from its tag on a clean machine (no cache) and compares it with
+# the files people download. Publishes nothing.
+name: Verify release
+
+on:
+  push:
+    branches: ["test/**"]
+    paths: [".github/workflows/verify-release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TAG: v0.15.5
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.15.5
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: cargo build --release --locked
+      - name: Get the released files
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir out | Out-Null
+          gh release download $env:TAG -p "*.exe" -D out/released
+          Copy-Item target\release\spox.exe out\rebuilt.exe
+          # unpack the setup wizard the normal way, into a folder of its own
+          $s = (Get-ChildItem out\released\SpoX-Setup-*.exe).FullName
+          Start-Process $s -Wait -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=$PWD\out\installed","/LOG=$PWD\out\setup.log"
+          Get-ChildItem out -Recurse -File | Get-FileHash -Algorithm SHA256 | Format-Table Hash, Path -AutoSize | Out-String -Width 250
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verify
+          path: out
