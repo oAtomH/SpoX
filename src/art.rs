@@ -125,7 +125,7 @@ mod tests {
             *p = if x > 200 && y > 200 { image::Rgba([20, 40, 200, 255]) } else if (x / 13) % 2 == 0 { image::Rgba([220, 20, 30, 255]) } else { image::Rgba([250, 250, 250, 255]) };
         }
         let px = super::pixelate(&img, 24, 6);
-        image::RgbaImage::from_raw(24, 24, px.clone()).unwrap().save("/tmp/pix_test.png").unwrap();
+        image::RgbaImage::from_raw(24, 24, px.clone()).unwrap().save(std::env::temp_dir().join("pix_test.png")).unwrap();
         for c in px.chunks(4) {
             let (r, g, b) = (c[0] as i32, c[1] as i32, c[2] as i32);
             let pink = r > 200 && g > 80 && g < 200 && b > 80 && b < 200;

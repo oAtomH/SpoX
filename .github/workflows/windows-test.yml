@@ -49,9 +49,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "test-${{ github.run_id }}" --draft --prerelease --target ${{ github.sha }} --title "SpoX test build (not a release)" --notes "For trying out only." SpoX-Setup-test.exe
+      - name: Software OpenGL for the try-out
+        shell: pwsh
+        run: C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-x86_64-mesa | Select-Object -Last 3
       - name: Install, start, close, uninstall
         shell: pwsh
         run: ./tools/windows-tryout.ps1 -Setup SpoX-Setup-test.exe -Out tryout
+      - name: Picture of the try-out
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "test-${{ github.run_id }}" tryout/screen.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -63,6 +72,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Software OpenGL for the try-out
+        shell: pwsh
+        run: C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-x86_64-mesa | Select-Object -Last 3
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

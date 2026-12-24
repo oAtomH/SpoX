@@ -23,7 +23,11 @@ Check 'SpoX.exe installed' (Test-Path $exe)
 Check 'Start menu shortcut' ((Get-ChildItem (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs') -Recurse -Filter 'SpoX.lnk').Count -gt 0)
 Check 'not set to start with Windows' ($null -eq (RunEntry))
 
-$p = Start-Process $exe -PassThru
+# the test machine has no graphics card: lend it Mesa's software OpenGL (from MSYS2), next to the exe
+$mesa = 'C:\msys64\mingw64\bin'
+Copy-Item "$mesa\opengl32.dll" $dir
+$env:PATH = "$mesa;$env:PATH"; $env:GALLIUM_DRIVER = 'llvmpipe'
+$p = Start-Process $exe -PassThru -RedirectStandardError (Join-Path $Out 'stderr.txt')
 Start-Sleep 12
 $p.Refresh()
 Say "running after 12 s: $(-not $p.HasExited)  window: '$(if (-not $p.HasExited) { $p.MainWindowTitle })'  exit code: $(if ($p.HasExited) { $p.ExitCode })"
@@ -40,6 +44,7 @@ if (-not $p.HasExited) {
   if (-not $p.WaitForExit(8000)) { Say 'had to stop it'; $p.Kill() }
 }
 
+if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
 # as if "Start with Windows" had been switched on inside SpoX
 Set-ItemProperty $run -Name SpoX -Value "`"$exe`" --tray"
 Start-Process (Join-Path $dir 'unins000.exe') -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
