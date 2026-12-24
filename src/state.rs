@@ -53,7 +53,10 @@ pub enum Ev {
     /// a song was added to a playlist (so the add menu can mark it)
     Added { playlist: String, uri: String },
     Removed { playlist: String, uri: String, key: String },
-    UpdateReady(String),
+    /// a newer version is out (nothing downloaded yet)
+    UpdateFound(String),
+    /// its setup wizard, downloaded after you pressed Update
+    UpdateSetup(Result<std::path::PathBuf, String>),
     /// SpoX shuffle state: on/off, shuffled or in your order, the list's name, songs it picked as
     /// "new", and what's coming (the whole rest of its order: (song, kind "list"/"new"/"user"))
     Smart { on: bool, shuffled: bool, list: String, list_uri: String, new_uris: Vec<String>, upcoming: Vec<(Track, String)>, busy: String },

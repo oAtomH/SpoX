@@ -283,7 +283,7 @@ impl App {
         if !demo {
             crate::desktop::start_hotkeys(cfg.clone(), solo.cmd.clone(), solo.live.clone(), ctx.clone());
         }
-        crate::update::start(cfg.clone(), tx.clone());
+        crate::update::start(cfg.clone(), tx.clone(), ctx.clone());
         crate::desktop::start_pacer(ctx.clone(), &crate::desktop::PACE_MS, egui::ViewportId::ROOT);
         if !demo {
             crate::desktop::start_output_watch(ctx.clone());
@@ -405,7 +405,7 @@ impl App {
         if first_run {
             app.cfg.lock().unwrap().panel_open = true;
         }
-        // offer the built-in installer once, when SpoX runs from e.g. Downloads
+        // mention the setup wizard once, when SpoX runs from e.g. Downloads
         if crate::install::should_offer() && !app.cfg.lock().unwrap().installed_asked {
             app.install_page = true;
             app.cfg.lock().unwrap().panel_open = true;
@@ -591,10 +591,20 @@ impl App {
                     }
                 }
             }
-            Ev::UpdateReady(v) => {
-                self.update_ready = Some(v.clone());
-                self.osd(format!("SPOX {} READY: MENU > RESTART", v));
+            Ev::UpdateFound(v) => {
+                self.osd(format!("SPOX {} IS OUT: MENU > UPDATE", v));
+                self.update_ready = Some(v);
             }
+            Ev::UpdateSetup(Ok(setup)) => {
+                if crate::win::open(&setup) {
+                    // the setup wizard takes over; this one closes without stopping the music
+                    self.quitting_for_install = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.osd("SETUP IS IN YOUR DOWNLOADS FOLDER");
+                }
+            }
+            Ev::UpdateSetup(Err(e)) => self.osd(format!("UPDATE FAILED: {}", e.to_uppercase())),
             Ev::Removed { playlist, uri, key } => {
                 if let Some(set) = self.contents.get_mut(&playlist) {
                     set.remove(&uri);
@@ -3426,7 +3436,7 @@ impl App {
             ("General".into(), String::new(), 0),
             ("When SpoX closes".into(), match c.on_close.as_str() { "keep" => "keep playing", "pause" => "pause music", _ => "stop Soloist" }.into(), 1),
             ("Minimize button".into(), if c.tray { "hide to tray" } else { "minimize" }.into(), 2),
-            ("Start with Windows".into(), onoff(c.start_with_windows), 3),
+            ("Start with Windows".into(), onoff(crate::win::starts_with_windows()), 3),
             ("Start hidden in tray".into(), onoff(c.start_in_tray), 4),
             ("Always on top".into(), onoff(c.always_on_top), 5),
             ("Ctrl+Alt hotkeys".into(), if !c.hotkeys { "off".to_string() } else {
@@ -3512,10 +3522,10 @@ impl App {
             // Spotify connection (it shows whatever plays on the account, Soloist too)
             ("Spotify's status on top?".into(), "open Discord...".into(), 9),
             ("App".into(), String::new(), 0),
-            ("Update automatically".into(), onoff(c.auto_update), 63),
-            ("Check for updates".into(), { let u = crate::update::status(); if u.is_empty() { "check now".into() } else { u } }, 96),
+            ("Look for updates".into(), onoff(c.auto_update), 63),
+            (format!("Check for updates (this is {}{})", env!("CARGO_PKG_VERSION"), option_env!("SPOX_LABEL").unwrap_or("")), { let u = crate::update::status(); if u.is_empty() { "check now".into() } else { u } }, 96),
             ("Memory (RAM)".into(), self.mem_text.clone(), 61),
-            ("Install SpoX for this user".into(), if crate::install::is_installed() { "installed".into() } else { "install...".into() }, 62),
+            ("Install SpoX for this user".into(), if crate::install::is_installed() { "installed".into() } else { "get setup...".into() }, 62),
             ("Account".into(), String::new(), 0),
             ("Soloist key / Client ID".into(), "edit...".into(), 50),
             ("Spotify sign-in".into(), if self.signed_in { "sign in again".into() } else { "sign in".into() }, 51),
@@ -3560,7 +3570,7 @@ impl App {
                 1 => c.on_close = cycle(&c.on_close, &["quit", "pause", "keep"]),
                 2 => c.tray = !c.tray,
                 3 => {
-                    c.start_with_windows = !c.start_with_windows;
+                    c.start_with_windows = !crate::win::starts_with_windows();
                     startup = Some(c.start_with_windows);
                 }
                 4 => c.start_in_tray = !c.start_in_tray,
@@ -3853,7 +3863,7 @@ impl App {
             self.request_art();
         }
         if let Some(on) = startup {
-            set_start_with_windows(on);
+            crate::win::set_start_with_windows(on);
         }
         if let Some(n) = note {
             self.osd(n);
@@ -3935,11 +3945,10 @@ impl App {
         let dim = self.skin.color("list_dim");
         let x = lr[0] + 1.0;
         let mut y = lr[1] + 1.0;
-        let dir = crate::install::install_dir();
         for (t, c) in [
-            ("Install SpoX for your user? No admin needed.", txt),
+            ("Install SpoX? The setup wizard does that.", txt),
             ("", txt),
-            ("- copies SpoX to your Programs folder", dim),
+            ("- no admin needed", dim),
             ("- Start menu + desktop shortcut", dim),
             ("- shows up in Settings > Apps (uninstall there)", dim),
             ("- your settings and sign-in stay as they are", dim),
@@ -3947,31 +3956,14 @@ impl App {
             self.text(p, o, s, x, y, t, c);
             y += lh;
         }
-        let shown = self.fit(&dir.display().to_string(), lr[2] - 4.0);
-        self.text(p, o, s, x, y, &shown, dim);
-        y += lh + 4.0;
-        let (go, w1) = self.page_button(p, o, s, inp, x, y, "[ Install ]", "Install, then restart from the new place", lh);
+        y += 4.0;
+        let (go, w1) = self.page_button(p, o, s, inp, x, y, "[ Get setup ]", "Opens the download page in your browser", lh);
         let (later, w2) = self.page_button(p, o, s, inp, x + w1 + 8.0, y, "[ Just run it ]", "Run from here without installing (asks only once)", lh);
         let (never, _) = self.page_button(p, o, s, inp, x + w1 + w2 + 16.0, y, "[ Portable ]", "Keep everything next to SpoX.exe (USB stick mode)", lh);
         if go {
-            let sww = self.cfg.lock().unwrap().start_with_windows;
-            match crate::install::install(true, sww) {
-                Ok(exe) => {
-                    {
-                        let mut c = self.cfg.lock().unwrap();
-                        c.installed_asked = true;
-                        c.save();
-                    }
-                    // hand over to the installed copy: stop our Soloist first so the new one starts clean
-                    soloist::stop_soloist();
-                    let _ = std::process::Command::new(&exe).arg("--after-install").current_dir(exe.parent().unwrap_or(std::path::Path::new("."))).spawn();
-                    self.quitting_for_install = true;
-                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Err(e) => self.osd(format!("INSTALL FAILED: {}", e.to_uppercase())),
-            }
+            net::open_url(crate::install::DOWNLOAD_PAGE);
         }
-        if later || never {
+        if go || later || never {
             if never {
                 let _ = std::fs::write(crate::config::exe_dir().join("portable.txt"), "SpoX portable mode: settings live in ./data\n");
             }
@@ -4103,7 +4095,7 @@ impl App {
         let _ = (tray_on, on_close);
         let mut items: Vec<(String, u8)> = vec![
             (
-                if !self.signed_in { format!("SpoX v{}", env!("CARGO_PKG_VERSION")) } else if self.profile_name.is_empty() { "Signed in".into() } else { self.profile_name.clone() },
+                if !self.signed_in { format!("SpoX v{}{}", env!("CARGO_PKG_VERSION"), option_env!("SPOX_LABEL").unwrap_or("")) } else if self.profile_name.is_empty() { "Signed in".into() } else { self.profile_name.clone() },
                 255,
             ),
             (format!("Size: {}x", scale), 0),
@@ -4114,7 +4106,7 @@ impl App {
             items.push(((if !has_client { "Set up Spotify keys..." } else if self.signed_in { "Sign in again (new features)" } else { "Sign in to Spotify" }).to_string(), 4));
         }
         if let Some(v) = &self.update_ready {
-            items.push((format!("Restart to update ({})", v), 20));
+            items.push((format!("Update to {}...", v), 20));
         }
         if self.signed_in {
             let dev = if self.play.is_active { self.device_name() } else { "another device".into() };
@@ -4161,10 +4153,12 @@ impl App {
                     self.osd("LOOKING FOR DEVICES...");
                 }
                 20 => {
-                    // hand over to the new version; this one closes without stopping the music
-                    crate::update::restart();
-                    self.quitting_for_install = true;
-                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if crate::install::is_installed() {
+                        crate::update::get(self.tx.clone(), self.ctx.clone());
+                        self.osd("GETTING THE NEW SETUP...");
+                    } else {
+                        net::open_url(crate::install::DOWNLOAD_PAGE);
+                    }
                 }
                 0 => {
                     let mut c = self.cfg.lock().unwrap();
@@ -4770,27 +4764,6 @@ fn load_tracks_cache(uri: &str) -> Option<Vec<Track>> {
             })
             .collect(),
     )
-}
-
-/// Adds/removes SpoX from Windows' startup apps (HKCU Run key). Starts hidden in the tray.
-fn set_start_with_windows(on: bool) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        let mut cmd = std::process::Command::new("reg");
-        if on {
-            cmd.args(["add", key, "/v", "SpoX", "/t", "REG_SZ", "/d", &format!("\"{}\" --tray", exe), "/f"]);
-        } else {
-            cmd.args(["delete", key, "/v", "SpoX", "/f"]);
-        }
-        let _ = cmd.creation_flags(0x0800_0000).status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = on;
-    }
 }
 
 fn history_path() -> std::path::PathBuf {

@@ -40,9 +40,13 @@ Name: "{userdesktop}\SpoX"; Filename: "{app}\SpoX.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SpoX"; ValueData: """{app}\SpoX.exe"" --tray"; Flags: uninsdeletevalue; Tasks: startup
+; the same switch inside SpoX (Settings) writes this value too: take it away when SpoX is removed
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "SpoX"; Flags: uninsdeletevalue dontcreatekey
+; SpoX 0.15.5 and older could install itself, with an entry of its own in Settings > Apps: this setup replaces it
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoX"; ValueType: none; Flags: deletekey dontcreatekey
 
 [Run]
 Filename: "{app}\SpoX.exe"; Description: "Start SpoX now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "taskkill"; Parameters: "/f /im soloist.exe"; Flags: runhidden; RunOnceId: "StopSoloist"
+Filename: "{app}\SpoX.exe"; Parameters: "--stop-soloist"; RunOnceId: "StopSoloist"

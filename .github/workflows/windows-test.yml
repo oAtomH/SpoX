@@ -1,0 +1,68 @@
+# Builds the Windows app and its setup wizard from a test branch, runs the tests and tries both
+# on GitHub's Windows machine. The files are only attached to the run: no release, so nobody's
+# SpoX updates to them.
+name: Windows test build
+
+on:
+  push:
+    branches: ["test/**"]
+    paths: ["src/**", "installer/**", "Cargo.*", "build.rs", "tools/windows-tryout.ps1", ".github/workflows/windows-test.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SPOX_LABEL: " test"
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: cargo test --locked
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: cargo build --release --locked
+      - name: Setup wizard
+        shell: pwsh
+        run: |
+          Copy-Item target\release\spox.exe SpoX.exe
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q /FSpoX-Setup-test installer\SpoX.iss
+          Get-FileHash SpoX.exe, SpoX-Setup-test.exe | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpoX-test
+          path: |
+            SpoX.exe
+            SpoX-Setup-test.exe
+      - name: Install, start, close, uninstall
+        shell: pwsh
+        run: ./tools/windows-tryout.ps1 -Setup SpoX-Setup-test.exe -Out tryout
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tryout
+          path: tryout
+
+  # the same try-out with the released version, to see what changed
+  released:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.15.5 -p "SpoX-Setup-*.exe" -O old.exe
+          ./tools/windows-tryout.ps1 -Setup old.exe -Out tryout -NoChecks
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tryout-released
+          path: tryout

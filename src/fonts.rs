@@ -52,10 +52,7 @@ pub fn user_font() -> Option<(String, Vec<u8>)> {
 pub fn open_fonts_dir() {
     let d = fonts_dir();
     let _ = std::fs::create_dir_all(&d);
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer").arg(&d).spawn();
-    }
+    crate::win::open(&d);
 }
 
 struct Setup {

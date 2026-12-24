@@ -104,6 +104,28 @@ fn try_connect() -> Option<Ws> {
     Some(ws)
 }
 
+/// Soloist is Spotify's program, not part of SpoX, so SpoX asks before it downloads it the first
+/// time. After a yes it also renews it (Soloist builds stop working after 90 days).
+fn may_download(cfg: &Shared) -> bool {
+    if cfg.lock().unwrap().soloist_ok {
+        return true;
+    }
+    let yes = crate::win::ask(
+        &format!(
+            "SpoX plays music through Spotify Soloist, Spotify's own player.\n\nDownload it from Spotify now, and keep it up to date?\n\nFrom: {}\nTo: {}",
+            DOWNLOAD_URL,
+            config::soloist_dir().display()
+        ),
+        "SpoX needs Spotify Soloist",
+    );
+    if yes {
+        let mut c = cfg.lock().unwrap();
+        c.soloist_ok = true;
+        c.save();
+    }
+    yes
+}
+
 fn download(ev: &Sender<Ev>, ctx: &egui::Context, to: &Path) -> Result<(), String> {
     status(ev, ctx, "DOWNLOADING SOLOIST...");
     let resp = net::agent().get(DOWNLOAD_URL).call().map_err(|e| e.to_string())?;
@@ -144,23 +166,8 @@ fn download(ev: &Sender<Ev>, ctx: &egui::Context, to: &Path) -> Result<(), Strin
 }
 
 fn kill_running() {
-    if let Ok(pid) = std::fs::read_to_string(data_dir().join("soloist.pid")) {
-        let pid = pid.trim().to_string();
-        if pid.is_empty() {
-            return;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid, "/F"])
-                .creation_flags(0x0800_0000)
-                .status();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::process::Command::new("kill").arg(&pid).status();
-        }
+    if let Some(pid) = pid() {
+        crate::win::stop_program(pid, &bin_path());
         std::thread::sleep(Duration::from_millis(300));
     }
 }
@@ -204,7 +211,9 @@ fn spawn(cfg: &Shared) -> Option<std::process::Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console. Stays a child of SpoX, so Task Manager lists it under SpoX.
+        // CREATE_NO_WINDOW: Soloist is a console program, and without this an empty black window
+        // would stay open. It's a child of SpoX, so Task Manager lists it under SpoX, and Settings
+        // shows it with its memory use.
         cmd.creation_flags(0x0800_0000);
     }
     cmd.spawn().ok()
@@ -228,6 +237,18 @@ fn run(cfg: Shared, ev: Sender<Ev>, ctx: egui::Context, rx: Receiver<String>, ta
         // 2. Otherwise make sure we have a binary, then start it.
         if ws.is_none() {
             if !bin_path().exists() {
+                if !may_download(&cfg) {
+                    // said no: SpoX stays open, and asks again when a new key is saved or SpoX restarts
+                    status(&ev, &ctx, "SOLOIST NOT DOWNLOADED: RESTART SPOX TO TRY AGAIN");
+                    loop {
+                        match rx.recv() {
+                            Ok(c) if c == "__restart__" => break,
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                    }
+                    continue;
+                }
                 match download(&ev, &ctx, &bin_path()) {
                     Ok(()) => {
                         let mut c = cfg.lock().unwrap();
@@ -285,10 +306,11 @@ fn run(cfg: Shared, ev: Sender<Ev>, ctx: egui::Context, rx: Receiver<String>, ta
             }
             (now_secs() - c.soloist_downloaded) / 86400
         };
-        if cfg!(windows) && age_days >= UPDATE_AFTER_DAYS && !new_bin_path().exists() {
+        if cfg!(windows) && cfg.lock().unwrap().soloist_ok && age_days >= UPDATE_AFTER_DAYS && !new_bin_path().exists() {
             let ev2 = ev.clone();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                // (the person said yes to renewing it in may_download)
                 let _ = download(&ev2, &ctx2, &new_bin_path());
                 status(&ev2, &ctx2, "");
             });

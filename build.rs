@@ -13,6 +13,9 @@ fn main() {
             res.set_icon(out.to_str().unwrap());
             res.set("FileDescription", "SpoX");
             res.set("ProductName", "SpoX");
+            res.set("CompanyName", "oAtomH");
+            res.set("LegalCopyright", "MIT license, github.com/oAtomH/SpoX");
+            res.set("OriginalFilename", "SpoX.exe");
             if let Err(e) = res.compile() {
                 println!("cargo:warning=SpoX icon not embedded ({e}); the app still works.");
             }

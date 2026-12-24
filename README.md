@@ -11,7 +11,7 @@ A tiny pixel-art Spotify mini player for Windows. Spotify's own **Soloist** play
 Get the newest version from **[Releases](https://github.com/oAtomH/SpoX/releases/latest)**:
 
 - **`SpoX-Setup-x.y.z.exe`**: the classic setup wizard.
-- **`SpoX.exe`**: just the app. The first time you run it, it offers to install itself (no admin needed), or you can run it as is.
+- **`SpoX.exe`**: just the app, to run as it is (or in portable mode, with everything next to it).
 
 Then follow step 2 below to get your keys. See also: [Privacy](PRIVACY.md) · [Terms](TERMS.md) · MIT license.
 
@@ -36,7 +36,7 @@ You need Spotify Premium for this.
    4. Copy the Client ID.
 4. Open SpoX. The Setup panel appears. Paste both values and click **[ Save ]** (Tab moves between the fields). Your browser opens once so you can approve playlist access.
 
-SpoX downloads `soloist.exe` by itself and keeps it updated. Soloist builds expire after 90 days.
+The first time, SpoX asks before it downloads Soloist, Spotify's own player, from Spotify's server. It goes in `%LOCALAPPDATA%\SpoX\soloist`, and SpoX renews it because Soloist builds expire after 90 days.
 
 ## 3. Pair once
 
@@ -94,8 +94,8 @@ To preview without Spotify, run `SpoX.exe` with the environment variable `SPOX_D
 
 Two ways, pick one:
 
-- **Simple:** send them just `SpoX.exe`. The first time they open it, SpoX offers to install itself (no admin needed): Start menu + desktop shortcut, and it shows up in *Settings → Apps* so they can uninstall it normally. They can also pick *Just run it* or *Portable*.
-- **Classic wizard:** run `build.bat installer`. It installs Inno Setup once, then makes `SpoX-Setup-0.5.0.exe` with the pixel-art wizard. Send them that file.
+- **Simple:** send them the [Releases](https://github.com/oAtomH/SpoX/releases/latest) page. `SpoX-Setup-x.y.z.exe` installs SpoX without admin rights, and *Settings → Apps* removes it again. `SpoX.exe` runs without installing.
+- **Your own build:** run `build.bat installer`. It installs Inno Setup once, then makes `SpoX-Setup-0.5.0.exe` with the pixel-art wizard. Send them that file.
 
 Each friend needs:
 
@@ -270,6 +270,13 @@ Turn on **Settings → Discord → Show song on Discord**. Your profile then sho
 - **Friends with SpoX** click **Join** (or *Ask to join*, which SpoX accepts by itself). Their SpoX jumps into the same song at the same moment. It's a one-time sync, not a live session: after that song, each of you carries on separately.
 - **Discord's own "Listen Along"** (the one that keeps you in sync) is only for Spotify's own Discord status. SpoX plays through your Spotify account, so if you link Spotify under *Discord → Settings → Connections*, Discord can show that status as well. Spotify users can then Listen Along with you, and you can Listen Along with them: it plays on SpoX if SpoX is your active Spotify device. This is Discord's own feature, so it may only work when your Spotify desktop or phone app is the device playing.
 
-## Updates (v0.5.4)
+## Updates
 
-From v0.5.4 on, SpoX updates itself. It checks GitHub when it starts (and every 6 hours), downloads the new version in the background and swaps it in. The menu then shows **Restart to update**; otherwise the new version starts the next time you open SpoX. Your settings, sign-in and skin stay as they are. Turn it off in Settings → App → Update automatically.
+SpoX checks GitHub when it starts (and every 6 hours) and tells you when a new version is out. Nothing is downloaded until you press **Update** in the menu: then SpoX saves the new setup wizard in your Downloads folder, checks that it's the file GitHub lists, and opens it. Your settings, sign-in and skin stay as they are. Turn the check off in Settings → App → Look for updates.
+
+## What SpoX does on your PC
+
+- **Start with Windows** is off until you turn it on (in the setup wizard or in Settings). It's one entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and the same switch removes it.
+- **Soloist** is the only other program SpoX runs. SpoX asks before it downloads it, and Task Manager shows it under SpoX.
+- **Friends with SpoX can join** (off by default) adds a `discord-…` link type under `HKCU\Software\Classes`, so Discord can open SpoX.
+- SpoX needs no admin rights and uses no command-line tools.

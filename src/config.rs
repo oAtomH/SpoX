@@ -53,6 +53,8 @@ pub struct Config {
     pub last_playlist: String,
     pub window_pos: Option<[f32; 2]>,
     pub soloist_downloaded: i64,
+    /// you said yes to SpoX downloading Spotify Soloist (and renewing it)
+    pub soloist_ok: bool,
     pub tray: bool,
     pub pinned: [bool; 3],
     pub scopes: String,
@@ -160,6 +162,7 @@ impl Default for Config {
             last_playlist: String::new(),
             window_pos: None,
             soloist_downloaded: 0,
+            soloist_ok: false,
             tray: true,
             pinned: [false; 3],
             scopes: String::new(),

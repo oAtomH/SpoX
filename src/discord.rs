@@ -191,19 +191,13 @@ fn activity(p: &Play, link: &str, party: Option<&str>, level: u8, show: &str) ->
 fn register_launcher() {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         let Ok(exe) = std::env::current_exe() else { return };
-        let key = format!(r"HKCU\Software\Classes\discord-{}", APP_ID);
+        let key = format!(r"Software\Classes\discord-{}", APP_ID);
         let exe = exe.display().to_string();
-        let cmd = format!("\"{}\"", exe);
-        for args in [
-            vec!["add".to_string(), key.clone(), "/ve".into(), "/d".into(), format!("URL:Run game {} protocol", APP_ID), "/f".into()],
-            vec!["add".to_string(), key.clone(), "/v".into(), "URL Protocol".into(), "/d".into(), String::new(), "/f".into()],
-            vec!["add".to_string(), format!(r"{}\DefaultIcon", key), "/ve".into(), "/d".into(), exe.clone(), "/f".into()],
-            vec!["add".to_string(), format!(r"{}\shell\open\command", key), "/ve".into(), "/d".into(), cmd.clone(), "/f".into()],
-        ] {
-            let _ = std::process::Command::new("reg").args(&args).creation_flags(0x0800_0000).status();
-        }
+        crate::win::reg_set(&key, "", &format!("URL:Run game {} protocol", APP_ID));
+        crate::win::reg_set(&key, "URL Protocol", "");
+        crate::win::reg_set(&format!(r"{}\DefaultIcon", key), "", &exe);
+        crate::win::reg_set(&format!(r"{}\shell\open\command", key), "", &format!("\"{}\"", exe));
     }
 }
 
@@ -322,7 +316,8 @@ pub fn start(cfg: Shared, live: Arc<Mutex<Play>>, solo: Sender<String>) {
                     last_sent = None;
                     continue;
                 }
-                if !registered {
+                // only "Friends with SpoX can join" needs it
+                if allow_join && !registered {
                     registered = true;
                     register_launcher();
                 }
@@ -406,9 +401,5 @@ fn log(line: &str) {
 /// status") can be switched off: that one comes from your Spotify account, not from SpoX or
 /// Soloist, and Discord shows it before SpoX's.
 pub fn open_connections() {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd").args(["/c", "start", "", "discord://-/settings/connections"]).creation_flags(0x0800_0000).spawn();
-    }
+    crate::win::open("discord://-/settings/connections");
 }

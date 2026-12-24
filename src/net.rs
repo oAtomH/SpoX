@@ -34,27 +34,9 @@ pub fn enc(s: &str) -> String {
 }
 
 pub fn open_url(url: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .creation_flags(0x0800_0000)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
+    crate::win::open(url);
 }
 
 pub fn open_folder(p: &std::path::Path) {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer").arg(p).spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
-    }
+    crate::win::open(p);
 }

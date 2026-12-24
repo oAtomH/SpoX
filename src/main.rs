@@ -18,10 +18,16 @@ mod tb;
 mod update;
 mod vis;
 mod web;
+mod win;
 
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    // the uninstaller asks SpoX to stop its own Soloist first
+    if std::env::args().any(|a| a == "--stop-soloist") {
+        soloist::stop_soloist();
+        return Ok(());
+    }
     // one SpoX at a time (Discord may start SpoX again when a friend clicks Join)
     #[cfg(windows)]
     unsafe {
