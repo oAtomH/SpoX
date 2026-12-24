@@ -24,7 +24,7 @@ Check 'Start menu shortcut' ((Get-ChildItem (Join-Path $env:APPDATA 'Microsoft\W
 Check 'not set to start with Windows' ($null -eq (RunEntry))
 
 # the test machine has no graphics card: lend it Mesa's software OpenGL (from MSYS2), next to the exe
-$mesa = 'C:\msys64\mingw64\bin'
+$mesa = 'C:\msys64\ucrt64\bin'
 Copy-Item "$mesa\opengl32.dll" $dir
 $env:PATH = "$mesa;$env:PATH"; $env:GALLIUM_DRIVER = 'llvmpipe'
 $p = Start-Process $exe -PassThru -RedirectStandardError (Join-Path $Out 'stderr.txt')
